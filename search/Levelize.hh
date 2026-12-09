@@ -37,7 +37,7 @@ namespace sta {
 class SearchPred;
 class GraphLoop;
 
-using VertexEdgeIterPair = std::pair<Vertex*,VertexOutEdgeIterator*>;
+using VertexEdgeIterPair = std::pair<Vertex*, VertexOutEdgeIterator>;
 using FindBackEdgesStack = std::stack<VertexEdgeIterPair>;
 using GraphLoopSeq = std::vector<GraphLoop*>;
 
@@ -78,7 +78,8 @@ public:
 
 protected:
   VertexSeq sortedRootsWithFanout();
-  VertexSeq findTopologicalOrder();
+  VertexSeq findTopologicalOrder(bool find_roots,
+                                 std::vector<size_t> &level_ends);
   void assignLevels(VertexSeq &topo_sorted);
   void findBackEdges();
   void recordLoop(Edge *edge,

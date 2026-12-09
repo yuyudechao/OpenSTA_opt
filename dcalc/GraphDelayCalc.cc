@@ -34,6 +34,7 @@
 #include "ClkNetwork.hh"
 #include "ContainerHelpers.hh"
 #include "Debug.hh"
+#include "DelayChange.hh"
 #include "Graph.hh"
 #include "InputDrive.hh"
 #include "Liberty.hh"
@@ -292,6 +293,8 @@ public:
   ~FindVertexDelays() override;
   void visit(Vertex *vertex) override;
   VertexVisitor *copy() const override;
+  EdgeSeq check_edges_;
+  EdgeSeq latch_edges_;
 
 protected:
   GraphDelayCalc *graph_delay_calc_;
@@ -312,6 +315,10 @@ FindVertexDelays::FindVertexDelays(const FindVertexDelays &find_vertex_delays) :
 
 FindVertexDelays::~FindVertexDelays()
 {
+  graph_delay_calc_->invalid_check_edges_.insert(check_edges_.begin(),
+                                                check_edges_.end());
+  graph_delay_calc_->invalid_latch_edges_.insert(latch_edges_.begin(),
+                                                latch_edges_.end());
   delete arc_delay_calc_;
 }
 
@@ -326,7 +333,7 @@ FindVertexDelays::copy() const
 void
 FindVertexDelays::visit(Vertex *vertex)
 {
-  graph_delay_calc_->findVertexDelay(vertex, arc_delay_calc_);
+  graph_delay_calc_->findVertexDelay(vertex, arc_delay_calc_, this);
 }
 
 void
@@ -409,15 +416,13 @@ GraphDelayCalc::seedDrvrSlew(Vertex *drvr_vertex,
   const Pin *drvr_pin = drvr_vertex->pin();
   debugPrint(debug_, "delay_calc", 2, "seed driver slew {}",
              drvr_vertex->to_string(this));
+  const LoadPinIndexMap load_pin_index_map = makeLoadPinIndexMap(drvr_vertex);
+  Port *port = network_->isTopLevelPort(drvr_pin) ? network_->port(drvr_pin)
+                                                 : nullptr;
   for (const Scene *scene : scenes_) {
-    const Sdc *sdc = scene->sdc();
+    InputDrive *drive = port ? scene->sdc()->findInputDrive(port) : nullptr;
     for (const MinMax *min_max : MinMax::range()) {
       for (const RiseFall *rf : RiseFall::range()) {
-        InputDrive *drive = nullptr;
-        if (network_->isTopLevelPort(drvr_pin)) {
-          Port *port = network_->port(drvr_pin);
-          drive = sdc->findInputDrive(port);
-        }
         if (drive) {
           const LibertyCell *drvr_cell;
           const LibertyPort *from_port, *to_port;
@@ -429,14 +434,15 @@ GraphDelayCalc::seedDrvrSlew(Vertex *drvr_vertex,
               from_port = driveCellDefaultFromPort(drvr_cell, to_port);
             findInputDriverDelay(drvr_cell, drvr_pin, drvr_vertex, rf,
                                  from_port, from_slews, to_port, scene, min_max,
-                                 arc_delay_calc);
+                                 load_pin_index_map, arc_delay_calc);
           }
           else
             seedNoDrvrCellSlew(drvr_vertex, drvr_pin, rf, drive, scene, min_max,
-                               arc_delay_calc);
+                               load_pin_index_map, arc_delay_calc);
         }
         else
-          seedNoDrvrSlew(drvr_vertex, drvr_pin, rf, scene, min_max, arc_delay_calc);
+          seedNoDrvrSlew(drvr_vertex, drvr_pin, rf, scene, min_max,
+                         load_pin_index_map, arc_delay_calc);
       }
     }
   }
@@ -449,6 +455,7 @@ GraphDelayCalc::seedNoDrvrCellSlew(Vertex *drvr_vertex,
                                    const InputDrive *drive,
                                    const Scene *scene,
                                    const MinMax *min_max,
+                                   const LoadPinIndexMap &load_pin_index_map,
                                    ArcDelayCalc *arc_delay_calc)
 {
   DcalcAPIndex ap_index = scene->dcalcAnalysisPtIndex(min_max);
@@ -478,11 +485,10 @@ GraphDelayCalc::seedNoDrvrCellSlew(Vertex *drvr_vertex,
     slew = load_cap * drive_res;
   }
   annotateVertexSlew(drvr_vertex, rf, scene, min_max, slew);
-  const LoadPinIndexMap load_pin_index_map = makeLoadPinIndexMap(drvr_vertex);
   ArcDcalcResult dcalc_result =
     arc_delay_calc->inputPortDelay(drvr_pin, delayAsFloat(slew), rf, parasitic,
                                    load_pin_index_map, scene, min_max);
-  annotateLoadDelays(drvr_vertex, rf, dcalc_result, load_pin_index_map, 
+  annotateLoadDelays(drvr_vertex, rf, dcalc_result, nullptr,
                      drive_delay, false, scene, min_max);
   arc_delay_calc->finishDrvrPin();
 }
@@ -504,6 +510,7 @@ GraphDelayCalc::seedNoDrvrSlew(Vertex *drvr_vertex,
                                const RiseFall *rf,
                                const Scene *scene,
                                const MinMax *min_max,
+                               const LoadPinIndexMap &load_pin_index_map,
                                ArcDelayCalc *arc_delay_calc)
 {
   DcalcAPIndex ap_index = scene->dcalcAnalysisPtIndex(min_max);
@@ -516,11 +523,10 @@ GraphDelayCalc::seedNoDrvrSlew(Vertex *drvr_vertex,
   }
   annotateVertexSlew(drvr_vertex, rf, scene, min_max, slew);
   Parasitic *parasitic = arc_delay_calc->findParasitic(drvr_pin, rf, scene, min_max);
-  const LoadPinIndexMap load_pin_index_map = makeLoadPinIndexMap(drvr_vertex);
   ArcDcalcResult dcalc_result =
     arc_delay_calc->inputPortDelay(drvr_pin, delayAsFloat(slew), rf, parasitic,
                                    load_pin_index_map, scene, min_max);
-  annotateLoadDelays(drvr_vertex, rf, dcalc_result, load_pin_index_map, delay_zero,
+  annotateLoadDelays(drvr_vertex, rf, dcalc_result, nullptr, delay_zero,
                      false, scene, min_max);
   arc_delay_calc->finishDrvrPin();
 }
@@ -600,6 +606,7 @@ GraphDelayCalc::findInputDriverDelay(const LibertyCell *drvr_cell,
                                      const LibertyPort *to_port,
                                      const Scene *scene,
                                      const MinMax *min_max,
+                                     const LoadPinIndexMap &load_pin_index_map,
                                      ArcDelayCalc *arc_delay_calc)
 {
   debugPrint(debug_, "delay_calc", 2, "  driver cell {} {}",
@@ -610,7 +617,7 @@ GraphDelayCalc::findInputDriverDelay(const LibertyCell *drvr_cell,
       if (arc->toEdge()->asRiseFall() == rf) {
         float from_slew = (*from_slews)[arc->fromEdge()->index()];
         findInputArcDelay(drvr_pin, drvr_vertex, arc, from_slew, scene, min_max,
-                          arc_delay_calc);
+                          load_pin_index_map, arc_delay_calc);
       }
     }
   }
@@ -626,6 +633,7 @@ GraphDelayCalc::findInputArcDelay(const Pin *drvr_pin,
                                   float from_slew,
                                   const Scene *scene,
                                   const MinMax *min_max,
+                                  const LoadPinIndexMap &load_pin_index_map,
                                   ArcDelayCalc *arc_delay_calc)
 {
   debugPrint(debug_, "delay_calc", 3, "  {} {} -> {} {} ({})",
@@ -641,7 +649,6 @@ GraphDelayCalc::findInputArcDelay(const Pin *drvr_pin,
     parasiticLoad(drvr_pin, drvr_rf, scene, min_max, nullptr, arc_delay_calc,
                   load_cap, parasitic);
 
-    const LoadPinIndexMap load_pin_index_map = makeLoadPinIndexMap(drvr_vertex);
     ArcDcalcResult intrinsic_result =
       arc_delay_calc->gateDelay(drvr_pin, arc, from_slew, 0.0, nullptr,
                                 load_pin_index_map, scene, min_max);
@@ -662,7 +669,7 @@ GraphDelayCalc::findInputArcDelay(const Pin *drvr_pin,
                delayAsString(intrinsic_delay, this),
                delayAsString(gate_slew, this));
     annotateVertexSlew(drvr_vertex, drvr_rf, scene, min_max, gate_slew);
-    annotateLoadDelays(drvr_vertex, drvr_rf, gate_result, load_pin_index_map, 
+    annotateLoadDelays(drvr_vertex, drvr_rf, gate_result, nullptr,
                        load_delay, false, scene, min_max);
     arc_delay_calc->finishDrvrPin();
   }
@@ -679,7 +686,8 @@ GraphDelayCalc::findDelays(Vertex *drvr_vertex)
 
 void
 GraphDelayCalc::findVertexDelay(Vertex *vertex,
-                                ArcDelayCalc *arc_delay_calc)
+                                ArcDelayCalc *arc_delay_calc,
+                                FindVertexDelays *visitor)
 {
   const Pin *pin = vertex->pin();
   debugPrint(debug_, "delay_calc", 2, "find delays {} ({})",
@@ -699,9 +707,9 @@ GraphDelayCalc::findVertexDelay(Vertex *vertex,
       load_slew_prev = loadSlews(load_pin_index_map);
     findDriverDelays(vertex, arc_delay_calc, load_pin_index_map);
     if (network_->direction(pin)->isInternal())
-      enqueueCheckEdges(vertex);
+      enqueueCheckEdges(vertex, visitor);
     graph_->visitFanouts(vertex, search_non_latch_pred_,
-                         [this, &load_slew_prev, &load_pin_index_map]
+                         [this, visitor, &load_slew_prev, &load_pin_index_map]
                          (Vertex *fanout) {
                            // Enqueue adjacent vertices even if the load slew
                            // did not change when non-incremental to stride
@@ -709,17 +717,17 @@ GraphDelayCalc::findVertexDelay(Vertex *vertex,
                            if (!delays_exist_
                                || loadSlewChanged(fanout, load_slew_prev,
                                                   load_pin_index_map)) {
-                             iter_->enqueue(fanout);
+                             iter_->enqueue(fanout, visitor);
                            }
                          });
   }
   else if (vertex->isLoad(network_)) {
     // Load vertex.
     // Includes top level bidirect load vertex with wire edge to bidirect driver.
-    enqueueCheckEdges(vertex);
+    enqueueCheckEdges(vertex, visitor);
     graph_->visitFanouts(vertex, search_non_latch_pred_,
-                         [this] (Vertex *fanout) {
-                           iter_->enqueue(fanout);
+                         [this, visitor] (Vertex *fanout) {
+                           iter_->enqueue(fanout, visitor);
                          });
   }
 }
@@ -754,7 +762,7 @@ GraphDelayCalc::loadSlewChanged(Vertex *load_vertex,
     size_t slew_count = graph_->slewCount();
     for (size_t i = 0; i < slew_count; i++) {
       const Slew slew = graph_->slew(load_vertex, i);
-      if (!delayEqual(slew, slews_prev[i], this))
+      if (delayChanged(slews_prev[i], slew))
         return true;
     }
     return false;
@@ -765,35 +773,45 @@ GraphDelayCalc::loadSlewChanged(Vertex *load_vertex,
 }
 
 void
-GraphDelayCalc::enqueueCheckEdges(Vertex *vertex)
+GraphDelayCalc::enqueueCheckEdges(Vertex *vertex,
+                                  FindVertexDelays *visitor)
 {
   if (vertex->hasChecks()) {
     VertexInEdgeIterator edge_iter(vertex, graph_);
-    LockGuard lock(invalid_edge_lock_);
     while (edge_iter.hasNext()) {
       Edge *edge = edge_iter.next();
-      if (edge->role()->isTimingCheck())
-        invalid_check_edges_.insert(edge);
+      if (edge->role()->isTimingCheck()) {
+        if (visitor)
+          visitor->check_edges_.push_back(edge);
+        else
+          invalid_check_edges_.insert(edge);
+      }
     }
   }
   if (vertex->isCheckClk()) {
     VertexOutEdgeIterator edge_iter(vertex, graph_);
-    LockGuard lock(invalid_edge_lock_);
     while (edge_iter.hasNext()) {
       Edge *edge = edge_iter.next();
-      if (edge->role()->isTimingCheck())
-        invalid_check_edges_.insert(edge);
+      if (edge->role()->isTimingCheck()) {
+        if (visitor)
+          visitor->check_edges_.push_back(edge);
+        else
+          invalid_check_edges_.insert(edge);
+      }
     }
   }
   if (network_->isLatchData(vertex->pin())) {
     // Latch D->Q arcs have to be re-evaled if level(D) > level(E)
     // because levelization does not traverse D->Q arcs to break loops.
     VertexOutEdgeIterator edge_iter(vertex, graph_);
-    LockGuard lock(invalid_edge_lock_);
     while (edge_iter.hasNext()) {
       Edge *edge = edge_iter.next();
-      if (edge->role() == TimingRole::latchDtoQ())
-        invalid_latch_edges_.insert(edge);
+      if (edge->role() == TimingRole::latchDtoQ()) {
+        if (visitor)
+          visitor->latch_edges_.push_back(edge);
+        else
+          invalid_latch_edges_.insert(edge);
+      }
     }
   }
 }
@@ -813,7 +831,6 @@ GraphDelayCalc::findDriverDelays(Vertex *drvr_vertex,
   }
   else if (drvr_vertex == multi_drvr->dcalcDrvr()) {
     initLoadSlews(drvr_vertex);
-    const LoadPinIndexMap load_pin_index_map1 = makeLoadPinIndexMap(drvr_vertex);
     // load_pin_index_map is built wrt to the dcalc driver, so if it has no
     // fanin the bidir load vertex has no wire edge and is not in the map.
     // Add it for the sake of the other drivers on the net.
@@ -961,6 +978,21 @@ GraphDelayCalc::initLoadSlews(Vertex *drvr_vertex)
   }
 }
 
+// Connected capacitances are independent of the input timing arc. Keep the
+// four most recent scene values only for the duration of a driver evaluation.
+struct DriverCapEntry
+{
+  const Scene *scene{nullptr};
+  NetCaps caps;
+};
+
+class DriverNetCaps
+{
+public:
+  std::array<std::array<DriverCapEntry, RiseFall::index_count>,
+             MinMax::index_count> entries;
+};
+
 void
 GraphDelayCalc::findDriverDelays1(Vertex *drvr_vertex,
                                   MultiDrvrNet *multi_drvr,
@@ -971,6 +1003,7 @@ GraphDelayCalc::findDriverDelays1(Vertex *drvr_vertex,
   initSlew(drvr_vertex);
   initWireDelays(drvr_vertex);
   bool delay_changed = false;
+  DriverNetCaps net_caps;
   RiseFallExists drvr_slew_set = {false, false};
   VertexInEdgeIterator edge_iter(drvr_vertex, graph_);
   while (edge_iter.hasNext()) {
@@ -978,7 +1011,7 @@ GraphDelayCalc::findDriverDelays1(Vertex *drvr_vertex,
     if (!edge->role()->isLatchDtoQ())
       delay_changed |= findDriverEdgeDelays(drvr_vertex, multi_drvr, edge,
                                             arc_delay_calc, load_pin_index_map,
-                                            drvr_slew_set, load_slew_set);
+                                            net_caps, drvr_slew_set, load_slew_set);
   }
   for (const RiseFall *rf : RiseFall::range()) {
     if (!drvr_slew_set[rf->index()])
@@ -1010,11 +1043,12 @@ GraphDelayCalc::findLatchEdgeDelays(Edge *edge)
   debugPrint(debug_, "delay_calc", 2, "find latch D->Q {}",
              sdc_network_->pathName(drvr_inst));
   const LoadPinIndexMap load_pin_index_map = makeLoadPinIndexMap(drvr_vertex);
+  DriverNetCaps net_caps;
   RiseFallExists drvr_slew_set = {false, false};
   RiseFallExists load_slew_set = {false, false};
   bool delay_changed = findDriverEdgeDelays(drvr_vertex, nullptr, edge,
                                             arc_delay_calc_, load_pin_index_map,
-                                            drvr_slew_set, load_slew_set);
+                                            net_caps, drvr_slew_set, load_slew_set);
   if (delay_changed && observer_)
     observer_->delayChangedTo(drvr_vertex);
 }
@@ -1025,6 +1059,7 @@ GraphDelayCalc::findDriverEdgeDelays(Vertex *drvr_vertex,
                                      Edge *edge,
                                      ArcDelayCalc *arc_delay_calc,
                                      const LoadPinIndexMap &load_pin_index_map,
+                                     DriverNetCaps &net_caps,
                                      // Return value.
                                      RiseFallExists &drvr_slew_set,
                                      RiseFallExists &load_slew_set)
@@ -1035,15 +1070,14 @@ GraphDelayCalc::findDriverEdgeDelays(Vertex *drvr_vertex,
   for (Scene *scene : scenes_) {
     const Mode *mode = scene->mode();
     if (search_pred_->searchFrom(from_vertex, mode)
-        && search_pred_->searchThru(edge, mode)) {
+        && search_pred_->searchThru(edge, mode)
+        && !mode->sim()->isDisabledCond(edge)) {
       for (const MinMax *min_max : MinMax::range()) {
         for (const TimingArc *arc : arc_set->arcs()) {
-          if (searchThru(edge, arc, mode)
-              // Constants disable edge cond expression.
-              && !mode->sim()->isDisabledCond(edge)) {
+          if (searchThru(edge, arc, mode)) {
             delay_changed |= findDriverArcDelays(drvr_vertex, multi_drvr, edge, arc,
                                                  scene, min_max, arc_delay_calc,
-                                                 load_pin_index_map);
+                                                 load_pin_index_map, &net_caps);
             size_t drvr_rf_index = arc->toEdge()->asRiseFall()->index();
             drvr_slew_set[drvr_rf_index] = true;
             load_slew_set[drvr_rf_index] = true;
@@ -1071,7 +1105,7 @@ GraphDelayCalc::findDriverArcDelays(Vertex *drvr_vertex,
   MultiDrvrNet *multi_drvr = multiDrvrNet(drvr_vertex);
   const LoadPinIndexMap load_pin_index_map = makeLoadPinIndexMap(drvr_vertex);
   findDriverArcDelays(drvr_vertex, multi_drvr, edge, arc, scene, min_max,
-                      arc_delay_calc, load_pin_index_map);
+                      arc_delay_calc, load_pin_index_map, nullptr);
 }
 
 bool
@@ -1082,7 +1116,8 @@ GraphDelayCalc::findDriverArcDelays(Vertex *drvr_vertex,
                                     const Scene *scene,
                                     const MinMax *min_max,
                                     ArcDelayCalc *arc_delay_calc,
-                                    const LoadPinIndexMap &load_pin_index_map)
+                                    const LoadPinIndexMap &load_pin_index_map,
+                                    DriverNetCaps *net_caps)
 {
   bool delay_changed = false;
   const RiseFall *from_rf = arc->fromEdge()->asRiseFall();
@@ -1090,9 +1125,10 @@ GraphDelayCalc::findDriverArcDelays(Vertex *drvr_vertex,
   if (from_rf && drvr_rf) {
     const Pin *drvr_pin = drvr_vertex->pin();
     const Parasitic *parasitic;
-    float load_cap;
+    float pin_cap, wire_cap;
     parasiticLoad(drvr_pin, drvr_rf, scene, min_max, multi_drvr, arc_delay_calc,
-                  load_cap, parasitic);
+                  pin_cap, wire_cap, parasitic, net_caps);
+    float load_cap = pin_cap + wire_cap;
 
     if (multi_drvr
         && multi_drvr->parallelGates(network_)) {
@@ -1105,7 +1141,7 @@ GraphDelayCalc::findDriverArcDelays(Vertex *drvr_vertex,
         ArcDcalcArg &dcalc_arg = dcalc_args[drvr_idx];
         ArcDcalcResult &dcalc_result = dcalc_results[drvr_idx];
         delay_changed |= annotateDelaysSlews(dcalc_arg.edge(), dcalc_arg.arc(),
-                                             dcalc_result, load_pin_index_map,
+                                             dcalc_result, &load_pin_index_map,
                                              scene, min_max);
       }
     }
@@ -1119,11 +1155,14 @@ GraphDelayCalc::findDriverArcDelays(Vertex *drvr_vertex,
       if (multi_drvr) {
         LockGuard lock(multi_drvr_lock_);
         delay_changed |= annotateDelaysSlews(edge, arc, dcalc_result,
-                                             load_pin_index_map, scene, min_max);
+                                             &load_pin_index_map, scene, min_max);
       }
-      else
-        delay_changed |= annotateDelaysSlews(edge, arc, dcalc_result,
-                                             load_pin_index_map, scene, min_max);
+      else {
+        const LoadPinIndexMap *indices = edge->to(graph_) == drvr_vertex
+          ? nullptr : &load_pin_index_map;
+        delay_changed |= annotateDelaysSlews(edge, arc, dcalc_result, indices,
+                                             scene, min_max);
+      }
     }
     arc_delay_calc->finishDrvrPin();
   }
@@ -1276,7 +1315,7 @@ bool
 GraphDelayCalc::annotateDelaysSlews(Edge *edge,
                                     const TimingArc *arc,
                                     ArcDcalcResult &dcalc_result,
-                                    const LoadPinIndexMap &load_pin_index_map,
+                                    const LoadPinIndexMap *shared_load_indices,
                                     const Scene *scene,
                                     const MinMax *min_max)
 {
@@ -1287,7 +1326,7 @@ GraphDelayCalc::annotateDelaysSlews(Edge *edge,
     Vertex *drvr_vertex = edge->to(graph_);
     annotateLoadDelays(drvr_vertex, arc->toEdge()->asRiseFall(),
                        dcalc_result,
-                       load_pin_index_map, delay_zero, true,
+                       shared_load_indices, delay_zero, true,
                        scene, min_max);
   }
   return delay_changed;
@@ -1359,19 +1398,22 @@ void
 GraphDelayCalc::annotateLoadDelays(Vertex *drvr_vertex,
                                    const RiseFall *drvr_rf,
                                    ArcDcalcResult &dcalc_result,
-                                   const LoadPinIndexMap &load_pin_index_map,
+                                   const LoadPinIndexMap *shared_load_indices,
                                    const ArcDelay &extra_delay,
                                    bool merge,
                                    const Scene *scene,
                                    const MinMax *min_max)
 {
+  size_t wire_index = 0;
   VertexOutEdgeIterator edge_iter(drvr_vertex, graph_);
   while (edge_iter.hasNext()) {
     Edge *wire_edge = edge_iter.next();
     if (wire_edge->isWire()) {
       Vertex *load_vertex = wire_edge->to(graph_);
-      Pin *load_pin = load_vertex->pin();
-      size_t load_idx = load_pin_index_map.at(load_pin);
+      // A single driver's result uses the wire edge order of makeLoadPinIndexMap.
+      size_t load_idx = shared_load_indices
+        ? shared_load_indices->at(load_vertex->pin()) : wire_index;
+      wire_index++;
       const ArcDelay &wire_delay = dcalc_result.wireDelay(load_idx);
       const Slew &load_slew = dcalc_result.loadSlew(load_idx);
       debugPrint(debug_, "delay_calc", 3,
@@ -1542,13 +1584,27 @@ GraphDelayCalc::parasiticLoad(const Pin *drvr_pin,
                               // Return values.
                               float &pin_cap,
                               float &wire_cap,
-                              const Parasitic *&parasitic) const
+                              const Parasitic *&parasitic,
+                              DriverNetCaps *net_caps) const
 {
   Parasitics *parasitics = scene->parasitics(min_max);
   bool has_net_load;
-  float fanout;
-  netCaps(drvr_pin, rf, scene, min_max, multi_drvr,
-          pin_cap, wire_cap, fanout, has_net_load);
+  DriverCapEntry *entry = net_caps
+    ? &net_caps->entries[min_max->index()][rf->index()] : nullptr;
+  if (entry && entry->scene == scene) {
+    pin_cap = entry->caps.pinCap();
+    wire_cap = entry->caps.wireCap();
+    has_net_load = entry->caps.hasNetLoad();
+  }
+  else {
+    float fanout;
+    netCaps(drvr_pin, rf, scene, min_max, multi_drvr,
+            pin_cap, wire_cap, fanout, has_net_load);
+    if (entry) {
+      entry->caps.init(pin_cap, wire_cap, fanout, has_net_load);
+      entry->scene = scene;
+    }
+  }
 
   parasitic = arc_delay_calc->findParasitic(drvr_pin, rf, scene, min_max);
   // set_load net has precedence over parasitics.

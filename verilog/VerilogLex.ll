@@ -49,6 +49,7 @@ typedef sta::VerilogParse::token token;
 %option prefix="Verilog"
 %option noyywrap
 %option never-interactive
+%option full ecs 8bit
 %option stack
 %option yylineno
 /* %option debug */
@@ -155,7 +156,7 @@ wor { return token::WOR; }
         loc->step();
         }
 
-{BLANK}	{ /* ignore blanks */ }
+{BLANK}+	{ /* ignore blanks */ }
 
 \"	{
 	token_.clear();

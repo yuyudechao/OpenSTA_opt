@@ -24,6 +24,8 @@
 
 #include "TagGroup.hh"
 
+#include <algorithm>
+
 #include "ClkInfo.hh"
 #include "Debug.hh"
 #include "Graph.hh"
@@ -309,14 +311,22 @@ void
 TagGroupBldr::copyPaths(TagGroup *tag_group,
                         Path *paths)
 {
-  for (auto const [tag1, path_index1] : path_index_map_) {
-    size_t path_index2;
-    bool exists2;
-    tag_group->pathIndex(tag1, path_index2, exists2);
-    if (exists2)
-      paths[path_index2] = paths_[path_index1];
-    else
-      sta_->report()->critical(1360, "tag group missing tag");
+  const PathIndexMap *group_map = tag_group->pathIndexMap();
+  auto group_iter = group_map->begin();
+  for (auto const [tag, path_index] : path_index_map_) {
+    if (group_iter != group_map->end() && group_iter->first == tag)
+      paths[group_iter->second] = paths_[path_index];
+    else {
+      size_t group_index;
+      bool exists;
+      tag_group->pathIndex(tag, group_index, exists);
+      if (exists)
+        paths[group_index] = paths_[path_index];
+      else
+        sta_->report()->critical(1360, "tag group missing tag");
+    }
+    if (group_iter != group_map->end())
+      ++group_iter;
   }
 }
 
@@ -332,15 +342,13 @@ static bool
 pathIndexMapEqual(const PathIndexMap *path_index_map1,
                   const PathIndexMap *path_index_map2)
 {
-  if (path_index_map1->size() == path_index_map2->size()) {
-    for (auto const [tag1, path_index1] : *path_index_map1) {
-      if (!path_index_map2->contains(tag1))
-        return false;
-    }
-    return true;
-  }
-  else
-    return false;
+  return path_index_map1->size() == path_index_map2->size()
+    && std::equal(path_index_map1->begin(), path_index_map1->end(),
+                  path_index_map2->begin(),
+                  [path_index_map2](const auto &entry1, const auto &entry2) {
+                    return entry1.first() == entry2.first()
+                      || path_index_map2->contains(entry1.first());
+                  });
 }
 
 bool

@@ -29,6 +29,8 @@
 
 namespace sta {
 
+class BfsIterator;
+
 // Abstract base class for visiting a vertex.
 class VertexVisitor
 {
@@ -37,6 +39,12 @@ public:
   virtual VertexVisitor *copy() const = 0;
   virtual void visit(Vertex *vertex) = 0;
   void operator()(Vertex *vertex) { visit(vertex); }
+
+private:
+  // Parallel visitors collect their discoveries until the level barrier.
+  BfsIterator *bfs_{nullptr};
+  VertexSeq pending_vertices_;
+  friend class BfsIterator;
 };
 
 // Collect visited pins into a PinSet.

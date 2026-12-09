@@ -24,11 +24,14 @@
 
 #include "Graph.hh"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <exception>
 
 #include "ContainerHelpers.hh"
 #include "Debug.hh"
+#include "DispatchQueue.hh"
 #include "FuncExpr.hh"
 #include "Liberty.hh"
 #include "MinMax.hh"
@@ -76,6 +79,58 @@ pinsHaveAssignedDelay(const Pin *from_pin,
 //
 ////////////////////////////////////////////////////////////////
 
+// OpenROAD fork: each batch owns complete instances or single-driver nets.
+struct GraphBuildEdge
+{
+  Vertex *from;
+  Vertex *to;
+  TimingArcSet *arc_set;
+  bool bidirect_inst_path;
+};
+
+using GraphEdgeBatches = std::vector<std::vector<GraphBuildEdge>>;
+
+struct GraphBuildPin
+{
+  Pin *pin;
+  bool bidirect;
+  bool reg_clk;
+};
+
+template <typename Visit>
+void
+Graph::visitBuildBatches(size_t count,
+                        Visit visit)
+{
+  std::atomic<size_t> next{0};
+  std::exception_ptr error;
+  std::mutex error_lock;
+  auto work = [&](size_t) {
+    try {
+      for (size_t i = next.fetch_add(1, std::memory_order_relaxed); i < count;
+           i = next.fetch_add(1, std::memory_order_relaxed))
+        visit(i);
+    }
+    catch (...) {
+      std::lock_guard lock(error_lock);
+      error = std::current_exception();
+      next.store(count, std::memory_order_relaxed);
+    }
+  };
+  try {
+    for (size_t i = 1; i < std::min(count, thread_count_); i++)
+      dispatch_queue_->dispatch(work);
+  }
+  catch (...) {
+    dispatch_queue_->finishTasks();
+    throw;
+  }
+  work(0);
+  dispatch_queue_->finishTasks();
+  if (error)
+    std::rethrow_exception(error);
+}
+
 Graph::Graph(StaState *sta,
              DcalcAPIndex ap_count) :
   StaState(sta),
@@ -101,7 +156,10 @@ Graph::makeGraph()
 {
   Stats stats(debug_, report_);
   makeVerticesAndEdges();
-  makeWireEdges();
+  initial_vertex_table_ = true;
+  if (thread_count_ <= 1 || vertexCount() < 2048
+      || !pin_bidirect_drvr_vertex_map_.empty() || !makeSingleDriverWireEdges())
+    makeWireEdges();
   stats.report("Make graph");
 }
 
@@ -115,19 +173,72 @@ Graph::makeVerticesAndEdges()
   vertices_ = new VertexTable;
   edges_ = new EdgeTable;
 
-  PinIterator *pin_iter = network_->pinIterator();
-  while (pin_iter->hasNext()) {
-    Pin *pin = pin_iter->next();
-    makePinVertices(pin);
-  }
-  delete pin_iter;
-
+  InstanceSeq instances{network_->topInstance()};
   LeafInstanceIterator *leaf_iter = network_->leafInstanceIterator();
-  while (leaf_iter->hasNext()) {
-    const Instance *inst = leaf_iter->next();
-    makeInstanceEdges(inst);
-  }
+  while (leaf_iter->hasNext())
+    instances.push_back(leaf_iter->next());
   delete leaf_iter;
+
+  if (thread_count_ > 1 && instances.size() >= 512) {
+    makeInstanceVertices(instances);
+    makeCellEdges(instances);
+  }
+  else {
+    for (const Instance *inst : instances) {
+      InstancePinIterator *pins = network_->pinIterator(inst);
+      while (pins->hasNext())
+        makePinVertices(pins->next());
+      delete pins;
+    }
+    for (size_t i = 1; i < instances.size(); i++)
+      makeInstanceEdges(instances[i]);
+  }
+}
+
+void
+Graph::makeInstanceVertices(const InstanceSeq &instances)
+{
+  constexpr size_t chunk_size = 256;
+  size_t count = (instances.size() + chunk_size - 1) / chunk_size;
+  std::vector<std::vector<GraphBuildPin>> batches(count);
+  visitBuildBatches(count, [&](size_t i) {
+    size_t end = std::min((i + 1) * chunk_size, instances.size());
+    for (size_t j = i * chunk_size; j < end; j++) {
+      InstancePinIterator *pins = network_->pinIterator(instances[j]);
+      while (pins->hasNext()) {
+        Pin *pin = pins->next();
+        const PortDirection *dir = network_->direction(pin);
+        if (!dir->isPowerGround())
+          batches[i].push_back({pin, dir->isBidirect(), network_->isRegClkPin(pin)});
+      }
+      delete pins;
+    }
+  });
+
+  std::vector<VertexId> starts(count);
+  for (size_t i = 0; i < count; i++) {
+    starts[i] = vertexCount() + 1;
+    for (const GraphBuildPin &entry : batches[i]) {
+      Vertex *load = vertices_->make();
+      network_->setVertexId(entry.pin, id(load));
+      if (entry.reg_clk)
+        reg_clk_vertices_.insert(reg_clk_vertices_.end(), load);
+      if (entry.bidirect) {
+        Vertex *drvr = vertices_->make();
+        pin_bidirect_drvr_vertex_map_.emplace(entry.pin, drvr);
+        if (entry.reg_clk)
+          reg_clk_vertices_.insert(reg_clk_vertices_.end(), drvr);
+      }
+    }
+  }
+  visitBuildBatches(count, [&](size_t i) {
+    VertexId id = starts[i];
+    for (const GraphBuildPin &entry : batches[i]) {
+      initVertex(vertex(id++), entry.pin, false, entry.reg_clk);
+      if (entry.bidirect)
+        initVertex(vertex(id++), entry.pin, true, entry.reg_clk);
+    }
+  });
 }
 
 class FindNetDrvrLoadCounts : public PinVisitor
@@ -202,11 +313,15 @@ Graph::makePinInstanceEdges(const Pin *pin)
   }
 }
 
-void
-Graph::makePortInstanceEdges(const Instance *inst,
-                             LibertyCell *cell,
-                             LibertyPort *from_to_port)
+template <typename MakeEdge>
+static void
+visitInstanceEdges(Graph *graph,
+                   const Instance *inst,
+                   LibertyCell *cell,
+                   LibertyPort *from_to_port,
+                   MakeEdge make_edge)
 {
+  Network *network = graph->network();
   for (TimingArcSet *arc_set : cell->timingArcSets()) {
     LibertyPort *from_port = arc_set->from();
     LibertyPort *to_port = arc_set->to();
@@ -214,13 +329,13 @@ Graph::makePortInstanceEdges(const Instance *inst,
          || from_port == from_to_port
          || to_port == from_to_port)
         && from_port) {
-      Pin *from_pin = network_->findPin(inst, from_port);
-      Pin *to_pin = network_->findPin(inst, to_port);
+      Pin *from_pin = network->findPin(inst, from_port);
+      Pin *to_pin = network->findPin(inst, to_port);
       if (from_pin && to_pin) {
         Vertex *from_vertex, *from_bidirect_drvr_vertex;
         Vertex *to_vertex, *to_bidirect_drvr_vertex;
-        pinVertices(from_pin, from_vertex, from_bidirect_drvr_vertex);
-        pinVertices(to_pin, to_vertex, to_bidirect_drvr_vertex);
+        graph->pinVertices(from_pin, from_vertex, from_bidirect_drvr_vertex);
+        graph->pinVertices(to_pin, to_vertex, to_bidirect_drvr_vertex);
         // From pin and/or to pin can be bidirect.
         //  For combinational arcs edge is to driver.
         //  For timing checks edge is to load.
@@ -230,9 +345,9 @@ Graph::makePortInstanceEdges(const Instance *inst,
           const TimingRole *role = arc_set->role();
           bool is_check = role->isTimingCheckBetween();
           if (to_bidirect_drvr_vertex && !is_check)
-            makeEdge(from_vertex, to_bidirect_drvr_vertex, arc_set);
+            make_edge(from_vertex, to_bidirect_drvr_vertex, arc_set, false);
           else if (to_vertex) {
-            makeEdge(from_vertex, to_vertex, arc_set);
+            make_edge(from_vertex, to_vertex, arc_set, false);
             if (is_check) {
               to_vertex->setHasChecks(true);
               from_vertex->setIsCheckClk(true);
@@ -241,9 +356,7 @@ Graph::makePortInstanceEdges(const Instance *inst,
           if (from_bidirect_drvr_vertex && to_vertex) {
             // Internal path from bidirect output back into the
             // instance.
-            Edge *edge = makeEdge(from_bidirect_drvr_vertex, to_vertex,
-                                  arc_set);
-            edge->setIsBidirectInstPath(true);
+            make_edge(from_bidirect_drvr_vertex, to_vertex, arc_set, true);
           }
         }
       }
@@ -252,25 +365,128 @@ Graph::makePortInstanceEdges(const Instance *inst,
 }
 
 void
+Graph::makePortInstanceEdges(const Instance *inst,
+                             LibertyCell *cell,
+                             LibertyPort *from_to_port)
+{
+  auto make_edge = [&](Vertex *from, Vertex *to, TimingArcSet *arc_set, bool bidirect) {
+    Edge *edge = makeEdge(from, to, arc_set);
+    if (bidirect)
+      edge->setIsBidirectInstPath(true);
+  };
+  visitInstanceEdges(this, inst, cell, from_to_port, make_edge);
+}
+
+void
+Graph::makeCellEdges(const InstanceSeq &instances)
+{
+  constexpr size_t chunk_size = 256;
+  size_t count = (instances.size() - 1 + chunk_size - 1) / chunk_size;
+  GraphEdgeBatches batches(count);
+  visitBuildBatches(count, [&](size_t i) {
+    size_t begin = i * chunk_size + 1;
+    size_t end = std::min(begin + chunk_size, instances.size());
+    auto record = [&](Vertex *from, Vertex *to, TimingArcSet *arcs, bool bidirect) {
+      batches[i].push_back({from, to, arcs, bidirect});
+    };
+    for (size_t j = begin; j < end; j++) {
+      const Instance *inst = instances[j];
+      LibertyCell *cell = network_->libertyCell(inst);
+      if (cell)
+        visitInstanceEdges(this, inst, cell, nullptr, record);
+    }
+  });
+  makeEdgeBatches(batches);
+}
+
+void
+Graph::makeEdgeBatches(const GraphEdgeBatches &batches)
+{
+  // Allocate IDs in serial traversal order. The table is dense during the
+  // initial build, and its block directory stays fixed while workers link it.
+  std::vector<EdgeId> starts;
+  starts.reserve(batches.size());
+  for (const auto &batch : batches) {
+    starts.push_back(edges_->size() + 1);
+    for (size_t j = 0; j < batch.size(); j++)
+      edges_->make();
+  }
+  visitBuildBatches(batches.size(), [&](size_t i) {
+    EdgeId id = starts[i];
+    for (const GraphBuildEdge &entry : batches[i]) {
+      Edge *next = edge(id++);
+      initEdge(next, entry.from, entry.to, entry.arc_set);
+      if (entry.bidirect_inst_path)
+        next->setIsBidirectInstPath(true);
+    }
+  });
+}
+
+// OpenROAD fork: single-driver nets have disjoint adjacency lists. Discard the
+// candidate batches before linking any edges if a second driver is found.
+bool
+Graph::makeSingleDriverWireEdges()
+{
+  constexpr size_t chunk_size = 1024;
+  const size_t count = vertexCount();
+  GraphEdgeBatches wires((count + chunk_size - 1) / chunk_size);
+  TimingArcSet *arc_set = TimingArcSet::wireTimingArcSet();
+  std::atomic<bool> single_driver{true};
+  visitBuildBatches(wires.size(), [&](size_t i) {
+    PinSet visited(network_);
+    PinSeq loads, drvrs;
+    size_t begin = 1 + i * chunk_size;
+    size_t end = std::min(count + 1, begin + chunk_size);
+    for (size_t id = begin;
+         id < end && single_driver.load(std::memory_order_relaxed); id++) {
+      Vertex *from = vertex(id);
+      Pin *pin = from->pin();
+      if (network_->isDriver(pin)) {
+        FindNetDrvrLoads visitor(pin, visited, loads, drvrs, network_);
+        network_->visitConnectedPins(pin, visitor);
+        if (drvrs.size() == 1 && drvrs.front() == pin) {
+          for (const Pin *load : loads) {
+            if (pin != load) {
+              Vertex *to = pinLoadVertex(load);
+              if (to)
+                wires[i].push_back({from, to, arc_set, false});
+            }
+          }
+        }
+        else
+          single_driver.store(false, std::memory_order_relaxed);
+        loads.clear();
+        drvrs.clear();
+      }
+    }
+  });
+  bool complete = single_driver.load(std::memory_order_relaxed);
+  if (complete)
+    makeEdgeBatches(wires);
+  return complete;
+}
+
+void
 Graph::makeWireEdges()
 {
+  PinSeq drvrs, loads;
   PinSet visited_drvrs(network_);
-  PinIterator *pin_iter = network_->pinIterator();
-  while (pin_iter->hasNext()) {
-    Pin *pin = pin_iter->next();
-    if (network_->isDriver(pin)
-        && !visited_drvrs.contains(pin))
-      makeWireEdgesFromPin(pin, visited_drvrs);
-    if (network_->isTopLevelPort(pin)
-        && network_->direction(pin)->isBidirect()) {
-      Vertex *bidir_load, *bidir_drvr;
-      pinVertices(pin, bidir_load, bidir_drvr);
-      Edge *edge = makeEdge(bidir_load, bidir_drvr,
-                            TimingArcSet::wireTimingArcSet());
-      edge->setIsBidirectPortPath(true);
+  const VertexId count = vertexCount();
+  for (VertexId id = 1; id <= count; id++) {
+    Vertex *load = vertex(id);
+    if (!load->isBidirectDriver()) {
+      Pin *pin = load->pin();
+      if (network_->isDriver(pin) && !visited_drvrs.contains(pin))
+        makeWireEdgesFromPin(pin, visited_drvrs, drvrs, loads);
+      if (!pin_bidirect_drvr_vertex_map_.empty()
+          && network_->isTopLevelPort(pin)
+          && network_->direction(pin)->isBidirect()) {
+        Edge *edge = makeEdge(load, pinDrvrVertex(pin),
+                              TimingArcSet::wireTimingArcSet());
+        edge->setIsBidirectPortPath(true);
+      }
     }
   }
-  delete pin_iter;
 }
 
 // Bidirect pins with no fanin (pads/bumps with no timing arcs) are
@@ -315,11 +531,14 @@ Graph::makeWireEdgesFromPin(const Pin *drvr_pin)
 
 void
 Graph::makeWireEdgesFromPin(const Pin *drvr_pin,
-                            PinSet &visited_drvrs)
+                            PinSet &visited_drvrs,
+                            PinSeq &drvrs,
+                            PinSeq &loads)
 {
   // Find all drivers and loads on the net to avoid N*M run time
   // for large fanin/fanout nets.
-  PinSeq drvrs, loads;
+  drvrs.clear();
+  loads.clear();
   FindNetDrvrLoads visitor(drvr_pin, visited_drvrs, loads, drvrs, network_);
   network_->visitConnectedPins(drvr_pin, visitor);
 
@@ -486,14 +705,24 @@ Graph::makeVertex(Pin *pin,
                   bool is_bidirect_drvr,
                   bool is_reg_clk)
 {
+  initial_vertex_table_ = false;
   Vertex *vertex = vertices_->make();
-  vertex->init(pin, is_bidirect_drvr, is_reg_clk);
-  initSlews(vertex);
-  if (pinHasAssignedSlew(pin, this))
-    vertex->setSlewAnnotated(true);
+  initVertex(vertex, pin, is_bidirect_drvr, is_reg_clk);
   if (is_reg_clk)
     reg_clk_vertices_.insert(vertex);
   return vertex;
+}
+
+void
+Graph::initVertex(Vertex *vertex,
+                  Pin *pin,
+                  bool bidirect,
+                  bool reg_clk)
+{
+  vertex->init(pin, bidirect, reg_clk);
+  initSlews(vertex);
+  if (pinHasAssignedSlew(pin, this))
+    vertex->setSlewAnnotated(true);
 }
 
 void
@@ -503,7 +732,8 @@ Graph::pinVertices(const Pin *pin,
                    Vertex *&bidirect_drvr_vertex)  const
 {
   vertex = Graph::vertex(network_->vertexId(pin));
-  if (network_->direction(pin)->isBidirect())
+  if (!pin_bidirect_drvr_vertex_map_.empty()
+      && network_->direction(pin)->isBidirect())
     bidirect_drvr_vertex = findKey(pin_bidirect_drvr_vertex_map_, pin);
   else
     bidirect_drvr_vertex = nullptr;
@@ -542,6 +772,7 @@ Graph::pinLoadVertex(const Pin *pin) const
 void
 Graph::deleteVertex(Vertex *vertex)
 {
+  initial_vertex_table_ = false;
   if (vertex->isRegClk())
     reg_clk_vertices_.erase(vertex);
   Pin *pin = vertex->pin_;
@@ -776,6 +1007,16 @@ Graph::makeEdge(Vertex *from,
                 TimingArcSet *arc_set)
 {
   Edge *edge = edges_->make();
+  initEdge(edge, from, to, arc_set);
+  return edge;
+}
+
+void
+Graph::initEdge(Edge *edge,
+                Vertex *from,
+                Vertex *to,
+                TimingArcSet *arc_set)
+{
   edge->init(id(from), id(to), arc_set);
   // Add out edge to from vertex.
   EdgeId next = from->out_edges_;
@@ -793,7 +1034,6 @@ Graph::makeEdge(Vertex *from,
   initArcDelays(edge);
   if (pinsHaveAssignedDelay(from->pin(), to->pin(), arc_set, this))
     edge->setDelayAnnotated(true);
-  return edge;
 }
 
 void
@@ -1600,7 +1840,8 @@ VertexIterator::findNext()
   while (pin_iter_ && pin_iter_->hasNext()) {
     Pin *pin = pin_iter_->next();
     vertex_ = graph_->vertex(network_->vertexId(pin));
-    bidir_vertex_ = network_->direction(pin)->isBidirect()
+    bidir_vertex_ = !graph_->pin_bidirect_drvr_vertex_map_.empty()
+                    && network_->direction(pin)->isBidirect()
       ? findKey(graph_->pin_bidirect_drvr_vertex_map_, pin)
       : nullptr;
     if (vertex_ || bidir_vertex_)

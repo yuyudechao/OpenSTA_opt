@@ -641,6 +641,8 @@ protected:
   std::atomic<Tag **> tags_;
   // Use pointer to tag set so Tag.hh does not need to be included.
   TagSet *tag_set_;
+  // OpenROAD fork: recent canonical tags with no exception state or CRPR path.
+  std::array<std::atomic<Tag *>, 64> simple_tags_{};
   std::vector<Tag **> tags_prev_;
   TagIndex tag_next_{0};
   std::mutex tag_lock_;

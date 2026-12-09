@@ -1011,8 +1011,9 @@ DmpCeffDelayCalc::gateDelay(const Pin *drvr_pin,
   const LibertyCell *drvr_cell = arc->from()->libertyCell();
   const LibertyLibrary *drvr_library = drvr_cell->libertyLibrary();
 
-  GateTableModel *table_model = arc->gateTableModel(scene, min_max);
-  if (table_model && parasitic) {
+  GateTableModel *table_model = parasitic ? arc->gateTableModel(scene, min_max)
+                                        : nullptr;
+  if (table_model) {
     float in_slew1 = delayAsFloat(in_slew);
     float c2, rpi, c1;
     parasitics_->piModel(parasitic, c2, rpi, c1);

@@ -149,6 +149,7 @@ ConcretePi::setPiModel(float c2,
                        float rpi,
                        float c1)
 {
+  is_reduced_ = false;
   c2_ = c2;
   rpi_ = rpi;
   c1_ = c1;
@@ -881,11 +882,34 @@ ConcreteParasitics::deleteNetBefore(const Net *net)
   parasitic_network_map_.erase(net);
 }
 
+static void
+deleteCachedReductions(MinMaxRiseFallParasitics &models)
+{
+  for (ConcreteParasitic *&model : models) {
+    if (model && model->isReducedParasiticNetwork()) {
+      delete model;
+      model = nullptr;
+    }
+  }
+}
+
 void
 ConcreteParasitics::loadPinCapacitanceChanged(const Pin *pin)
 {
-  // Delete reduced models that depend on load pin capacitances.
-  deleteReducedParasitics(pin);
+  if (network_->isTopLevelPort(pin)) {
+    // Only a reduction backed by a detailed network can be recomputed.
+    const Net *net = findParasiticNet(pin);
+    auto network_itr = parasitic_network_map_.find(net);
+    if (network_itr != parasitic_network_map_.end() && !network_itr->second.empty()) {
+      for (const Pin *drvr : *network_->drivers(net)) {
+        auto itr = drvr_parasitic_map_.find(drvr);
+        if (itr != drvr_parasitic_map_.end())
+          deleteCachedReductions(itr->second);
+      }
+    }
+  }
+  else
+    deleteReducedParasitics(pin);
 }
 
 void

@@ -294,6 +294,7 @@ protected:
   const Transition *to_rf_;
   unsigned index_;
   TimingModel *model_;
+  GateTableModel *gate_table_model_;
   ScaledTimingModelMap *scaled_models_{nullptr};
   ScaledTimingModelMap *scaled_retain_models_{nullptr};
   std::vector<TimingArc*> scene_arcs_;

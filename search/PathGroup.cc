@@ -114,11 +114,7 @@ PathGroup::~PathGroup()
 bool
 PathGroup::saveable(PathEnd *path_end)
 {
-  float threshold;
-  {
-    LockGuard lock(lock_);
-    threshold = threshold_;
-  }
+  float threshold = threshold_.load(std::memory_order_relaxed);
   if (cmp_slack_) {
     // Crpr increases the slack, so check the slack
     // without crpr first because it is expensive to find.
@@ -1020,9 +1016,15 @@ PathGroups::makeGroupPathEnds(VertexSet &endpoints,
       visitors(thread_count_,
                MakeEndpointPathEnds(visitor, Scene::sceneSet(scenes),
                                     min_max, this));
-    for (const auto endpoint : endpoints) {
-      dispatch_queue_->dispatch( [endpoint, &visitors](size_t i)
-      { visitors[i].visit(endpoint); } );
+    auto it = endpoints.begin();
+    while (it != endpoints.end()) {
+      auto first = it;
+      for (size_t i = 0; i < 32 && it != endpoints.end(); i++)
+        ++it;
+      dispatch_queue_->dispatch([first, it, &visitors](size_t thread) {
+        for (auto endpoint = first; endpoint != it; ++endpoint)
+          visitors[thread].visit(*endpoint);
+      });
     }
     dispatch_queue_->finishTasks();
   }

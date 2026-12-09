@@ -40,6 +40,7 @@
 #include "DataCheck.hh"
 #include "Debug.hh"
 #include "Delay.hh"
+#include "dcalc/DelayChange.hh"
 #include "DispatchQueue.hh"
 #include "ExceptionPath.hh"
 #include "Fuzzy.hh"
@@ -360,6 +361,8 @@ Search::deleteTags()
   made_filter_clk_info_ = false;
 
   tag_next_ = 0;
+  for (auto &entry : simple_tags_)
+    entry.store(nullptr, std::memory_order_relaxed);
   deleteContents(tag_set_);
 
   deleteContents(clk_info_set_);
@@ -1248,7 +1251,7 @@ ArrivalVisitor::visit(Vertex *vertex,
                                else if (clks_only_ && vertex->isRegClk())
                                  search_->arrivalInvalid(fanout);
                                else
-                                 search_->arrivalIterator()->enqueue(fanout);
+                                 search_->arrivalIterator()->enqueue(fanout, this);
                              });
   }
   if (arrivals_changed) {
@@ -1293,23 +1296,21 @@ ArrivalVisitor::seedArrivals(Vertex *vertex)
     if (search_->isInputArrivalSrchStart(vertex))
       search_->seedInputArrival(pin, vertex, mode, tag_bldr_);
     // Do not apply input delay to bidir load vertices.
-    if (!(network_->direction(pin)->isBidirect() && !vertex->isBidirectDriver())
+    // OpenROAD fork: analysis_corner support.
+    if ((sdc->hasInputDelay(pin) || modeHasCornerInputDelay(mode, pin))
         && !network_->isTopLevelPort(pin)
-        // OpenROAD fork: analysis_corner support.
-        && (sdc->hasInputDelay(pin) || modeHasCornerInputDelay(mode, pin)))
+        && !(network_->direction(pin)->isBidirect() && !vertex->isBidirectDriver()))
       search_->seedInputSegmentArrival(pin, vertex, mode, tag_bldr_);
     if (sdc->isPathDelayInternalFrom(pin) && !sdc->isLeafPinClock(pin))
       // set_min/max_delay -from internal pin.
       search_->makeUnclkedPaths(vertex, false, true, tag_bldr_, mode);
-    if (search_->isSrchRoot(vertex, mode)) {
-      bool is_reg_clk = vertex->isRegClk();
-      if (is_reg_clk
-          // Internal roots isolated by disabled pins are seeded with no clock.
-          || (search_->unconstrainedPaths() && !network_->isTopLevelPort(pin))) {
-        debugPrint(debug_, "search", 2, "arrival seed unclked root {}",
-                   network_->pathName(pin));
-        search_->makeUnclkedPaths(vertex, is_reg_clk, false, tag_bldr_, mode);
-      }
+    bool is_reg_clk = vertex->isRegClk();
+    if ((is_reg_clk
+         || (search_->unconstrainedPaths() && !network_->isTopLevelPort(pin)))
+        && search_->isSrchRoot(vertex, mode)) {
+      debugPrint(debug_, "search", 2, "arrival seed unclked root {}",
+                 network_->pathName(pin));
+      search_->makeUnclkedPaths(vertex, is_reg_clk, false, tag_bldr_, mode);
     }
     // Register/latch clock pin that is not connected to a declared clock.
     // Seed with unclocked tag, zero arrival and allow search thru reg
@@ -1332,7 +1333,7 @@ ArrivalVisitor::constrainedRequiredsInvalid(Vertex *vertex,
                                             bool is_clk)
 {
   Pin *pin = vertex->pin();
-  if (network_->isLoad(pin) && search_->requiredsExist()) {
+  if (search_->requiredsExist() && network_->isLoad(pin)) {
     if (is_clk && network_->isCheckClk(pin)) {
       VertexOutEdgeIterator edge_iter(vertex, graph_);
       while (edge_iter.hasNext()) {
@@ -1378,7 +1379,7 @@ Search::arrivalsChanged(Vertex *vertex,
       Path *path2 = tag_bldr->tagMatchPath(tag1);
       if (path2 == nullptr
           || path1->tag(this) != path2->tag(this)
-          || !delayEqual(path1->arrival(), path2->arrival(), this)
+          || delayChanged(path1->arrival(), path2->arrival())
           || path1->prevEdge(this) != path2->prevEdge(this)
           || path1->prevArc(this) != path2->prevArc(this)
           || path1->prevPath() != path2->prevPath())
@@ -1748,19 +1749,64 @@ Search::makeUnclkedPaths(Vertex *vertex,
   return search_from;
 }
 
-void
-Search::findRootVertices(VertexSet &vertices)
+// OpenROAD fork: evaluate independent predicates in parallel and collect
+// matches in the graph iterator's order.
+template <typename Predicate, typename Collect>
+static void
+collectMatchingVertices(Graph *graph,
+                        bool initial_table,
+                        size_t thread_count,
+                        DispatchQueue *queue,
+                        Predicate matches,
+                        Collect collect)
 {
-  VertexIterator vertex_iter(graph_);
-  while (vertex_iter.hasNext()) {
-    Vertex *vertex = vertex_iter.next();
-    for (Mode *mode : modes_) {
-      if (isSrchRoot(vertex, mode)) {
-        vertices.insert(vertex);
-        break;
+  constexpr size_t chunk_size = 256;
+  if (initial_table) {
+    size_t count = graph->vertexCount();
+    if (thread_count <= 1 || count < chunk_size) {
+      for (size_t id = 1; id <= count; id++) {
+        Vertex *vertex = graph->vertex(id);
+        if (matches(vertex))
+          collect(vertex);
+      }
+    }
+    else {
+      std::vector<char> matched(count);
+      for (size_t from = 0; from < count; from += chunk_size) {
+        size_t to = std::min(from + chunk_size, count);
+        queue->dispatch([graph, &matches, &matched, from, to](size_t) {
+          for (size_t i = from; i < to; i++)
+            matched[i] = matches(graph->vertex(i + 1));
+        });
+      }
+      queue->finishTasks();
+      for (size_t i = 0; i < count; i++) {
+        if (matched[i])
+          collect(graph->vertex(i + 1));
       }
     }
   }
+  else {
+    VertexIterator iter(graph);
+    while (iter.hasNext()) {
+      Vertex *vertex = iter.next();
+      if (matches(vertex))
+        collect(vertex);
+    }
+  }
+}
+
+void
+Search::findRootVertices(VertexSet &vertices)
+{
+  auto is_root = [this](Vertex *vertex) {
+    return std::any_of(modes_.begin(), modes_.end(), [&](const Mode *mode) {
+      return isSrchRoot(vertex, mode);
+    });
+  };
+  collectMatchingVertices(graph_, graph_->initial_vertex_table_, thread_count_,
+                          dispatch_queue_, is_root,
+                          [&vertices](Vertex *vertex) { vertices.insert(vertex); });
 }
 
 bool
@@ -1800,10 +1846,12 @@ bool
 Search::isInputArrivalSrchStart(Vertex *vertex)
 {
   const Pin *pin = vertex->pin();
-  const PortDirection *dir = network_->direction(pin);
-  bool is_top_level_port = network_->isTopLevelPort(pin);
-  return (is_top_level_port
-          && (dir->isInput() || (dir->isBidirect() && vertex->isBidirectDriver())));
+  bool is_start = false;
+  if (network_->isTopLevelPort(pin)) {
+    const PortDirection *dir = network_->direction(pin);
+    is_start = dir->isInput() || (dir->isBidirect() && vertex->isBidirectDriver());
+  }
+  return is_start;
 }
 
 void
@@ -2179,18 +2227,20 @@ PathVisitor::visitEdge(const Pin *from_pin,
   TagGroup *from_tag_group = search_->tagGroup(from_vertex);
   if (from_tag_group) {
     TimingArcSet *arc_set = edge->timingArcSet();
-    VertexPathIterator from_iter(from_vertex, search_);
     const Mode *prev_mode = nullptr;
-    while (from_iter.hasNext()) {
-      Path *from_path = from_iter.next();
-      const Mode *mode = from_path->mode(this);
+    Path *paths = from_vertex->paths();
+    size_t path_count = from_tag_group->pathCount();
+    for (size_t i = 0; i < path_count; i++) {
+      Path *from_path = &paths[i];
+      const Tag *from_tag = from_path->tag(this);
+      const Mode *mode = from_tag->scene()->mode();
       if (mode == prev_mode
           || (pred_->searchFrom(from_vertex, mode)
               && pred_->searchThru(edge, mode)
               && pred_->searchTo(to_vertex, mode))) {
         prev_mode = mode;
-        const MinMax *min_max = from_path->minMax(this);
-        const RiseFall *from_rf = from_path->transition(this);
+        const MinMax *min_max = from_tag->minMax();
+        const RiseFall *from_rf = from_tag->transition();
         TimingArc *arc1, *arc2;
         arc_set->arcsFrom(from_rf, arc1, arc2);
         if (!visitArc(from_pin, from_vertex, from_rf, from_path, edge, arc1, to_pin,
@@ -2249,7 +2299,7 @@ PathVisitor::visitFromPath(const Pin *from_pin,
   const Clock *clk = from_clk_info->clock();
   Arrival from_arrival = from_path->arrival();
   ArcDelay arc_delay = 0.0;
-  DcalcAPIndex dcalc_ap = from_path->dcalcAnalysisPtIndex(this);
+  DcalcAPIndex dcalc_ap = scene->dcalcAnalysisPtIndex(min_max);
   Arrival to_arrival;
   if (from_clk_info->isGenClkSrcPath()) {
     if (!sdc->clkStopPropagation(clk, from_pin, from_rf, to_pin, to_rf)
@@ -2531,7 +2581,7 @@ Search::clkInfoWithCrprClkPath(const ClkInfo *from_clk_info,
                                Path *from_path)
 {
   Scene *scene = from_clk_info->scene();
-  if (crprActive(scene->mode()))
+  if (from_clk_info->isPropagated() && crprActive(scene->mode()))
     return findClkInfo(scene, from_clk_info->clkEdge(), from_clk_info->clkSrc(),
                        from_clk_info->isPropagated(), from_clk_info->genClkSrc(),
                        from_clk_info->isGenClkSrcPath(),
@@ -2642,7 +2692,10 @@ Search::thruClkInfo(Path *from_path,
               // the reg clk path is the crpr clk path.
               && arc_delay_min_max_eq))) {
     to_crpr_clk_path = from_path;
-    changed = true;
+    // Ideal clocks store a null CRPR path in ClkInfo.
+    changed |= to_clk_prop || from_clk_info->genClkSrc() != gen_clk_src
+               || from_clk_info->minMax() != min_max
+               || from_clk_info->scene() != scene;
   }
 
   // Propagate liberty "pulse_clock" transition to transitive fanout.
@@ -3171,54 +3224,58 @@ Search::findTag(Scene *scene,
 {
   Tag probe(scene, 0, rf, min_max, clk_info, is_clk, input_delay, is_segment_start,
             states, false);
-  if (tag_cache) {
-    Tag *tag = findKey(*tag_cache, &probe);
-    if (tag) {
-      if (own_states)
-        delete states;
-      return tag;
-    }
+  Tag *tag = tag_cache ? findKey(*tag_cache, &probe) : nullptr;
+  const bool simple = states == nullptr && !clk_info->isPropagated()
+                      && !clk_info->crprPathRefsFilter();
+  auto &entry = simple_tags_[probe.hash(false, this) % simple_tags_.size()];
+  if (!tag && simple) {
+    Tag *recent = entry.load(std::memory_order_acquire);
+    if (recent && Tag::equal(&probe, recent, this))
+      tag = recent;
   }
+  if (!tag) {
+    LockGuard lock(tag_lock_);
+    tag = findKey(*tag_set_, &probe);
+    if (tag == nullptr) {
+      // Make rise/fall versions of the tag to avoid tag_set lookups when the
+      // only change is the rise/fall edge.
+      for (const RiseFall *rf1 : RiseFall::range()) {
+        ExceptionStateSet *new_states =
+            !own_states && states ? new ExceptionStateSet(*states) : states;
+        TagIndex tag_index = tag_next_++;
+        Tag *tag1 = new Tag(scene, tag_index, rf1, min_max, clk_info, is_clk,
+                            input_delay, is_segment_start, new_states, true);
+        own_states = false;
+        // Make sure tag can be indexed in tags_ before it is visible to
+        // other threads via tag_set_.
+        tags_[tagsTableRfIndex(tag_index, rf1)] = tag1;
+        if (tag1->isFilter() || clk_info->crprPathRefsFilter())
+          filter_tags_.push_back(tagsTableRfIndex(tag_index, rf1));
+        tag_set_->insert(tag1);
+        if (tag_cache)
+          tag_cache->insert(tag1);
+        if (rf1 == rf)
+          tag = tag1;
 
-  LockGuard lock(tag_lock_);
-  Tag *tag = findKey(*tag_set_, &probe);
-  if (tag == nullptr) {
-    // Make rise/fall versions of the tag to avoid tag_set lookups when the
-    // only change is the rise/fall edge.
-    for (const RiseFall *rf1 : RiseFall::range()) {
-      ExceptionStateSet *new_states =
-          !own_states && states ? new ExceptionStateSet(*states) : states;
-      TagIndex tag_index = tag_next_++;
-      Tag *tag1 = new Tag(scene, tag_index, rf1, min_max, clk_info, is_clk,
-                          input_delay, is_segment_start, new_states, true);
-      own_states = false;
-      // Make sure tag can be indexed in tags_ before it is visible to
-      // other threads via tag_set_.
-      tags_[tagsTableRfIndex(tag_index, rf1)] = tag1;
-      if (tag1->isFilter() || clk_info->crprPathRefsFilter())
-        filter_tags_.push_back(tagsTableRfIndex(tag_index, rf1));
-      tag_set_->insert(tag1);
-      if (tag_cache)
-        tag_cache->insert(tag1);
-      if (rf1 == rf)
-        tag = tag1;
+        if (tag_next_ == tag_index_max)
+          report_->critical(1511, "max tag index exceeded");
+      }
 
-      if (tag_next_ == tag_index_max)
-        report_->critical(1511, "max tag index exceeded");
+      // If tags_ needs to grow make the new array and copy the
+      // contents into it before updating tags_ so that other threads
+      // can use Search::tag(TagIndex) without returning gubbish.
+      if (tag_next_ == tag_capacity_) {
+        TagIndex tag_capacity = tag_capacity_ * 2;
+        Tag **tags = new Tag *[tag_capacity];
+        std::copy_n(tags_.load(), tag_capacity_, tags);
+        tags_prev_.push_back(tags_);
+        tags_ = tags;
+        tag_capacity_ = tag_capacity;
+        tag_set_->reserve(tag_capacity);
+      }
     }
-
-    // If tags_ needs to grow make the new array and copy the
-    // contents into it before updating tags_ so that other threads
-    // can use Search::tag(TagIndex) without returning gubbish.
-    if (tag_next_ == tag_capacity_) {
-      TagIndex tag_capacity = tag_capacity_ * 2;
-      Tag **tags = new Tag *[tag_capacity];
-      std::copy_n(tags_.load(), tag_capacity_, tags);
-      tags_prev_.push_back(tags_);
-      tags_ = tags;
-      tag_capacity_ = tag_capacity;
-      tag_set_->reserve(tag_capacity);
-    }
+    if (simple && !tag->states() && !tag->clkInfo()->crprPathRefsFilter())
+      entry.store(tag, std::memory_order_release);
   }
   if (own_states)
     delete states;
@@ -3321,9 +3378,10 @@ Search::deratedDelay(const Vertex *from_vertex,
   if (overlay_sdc)
     sdc = overlay_sdc;
   // ---- OpenROAD fork: analysis_corner support (end) ----
-  float derate = timingDerate(from_vertex, arc, edge, is_clk, sdc, min_max);
-  const ArcDelay &delay = graph_->arcDelay(edge, arc, dcalc_ap);
-  return delayProduct(delay, derate, this);;
+  float derate = sdc->hasDeratingFactors()
+    ? timingDerate(from_vertex, arc, edge, is_clk, sdc, min_max) : 1.0F;
+  const ArcDelay delay = graph_->arcDelay(edge, arc, dcalc_ap);
+  return delayProduct(delay, derate, this);
 }
 
 float
@@ -3467,15 +3525,14 @@ VertexSet &
 Search::endpoints()
 {
   if (!endpoints_initialized_) {
-    VertexIterator vertex_iter(graph_);
-    while (vertex_iter.hasNext()) {
-      Vertex *vertex = vertex_iter.next();
-      if (isEndpoint(vertex)) {
-        debugPrint(debug_, "endpoint", 2, "insert {}",
-                   vertex->to_string(this));
-        endpoints_.insert(vertex);
-      }
-    }
+    auto insert_endpoint = [this](Vertex *vertex) {
+      debugPrint(debug_, "endpoint", 2, "insert {}", vertex->to_string(this));
+      endpoints_.insert(vertex);
+    };
+    bool initial_table = graph_->initial_vertex_table_ && !debug_->check("endpoint", 2);
+    collectMatchingVertices(graph_, initial_table, thread_count_, dispatch_queue_,
+                            [this](Vertex *vertex) { return isEndpoint(vertex); },
+                            insert_endpoint);
     endpoints_initialized_ = true;
   }
   if (!invalid_endpoints_.empty()) {
@@ -3718,7 +3775,7 @@ RequiredCmp::requiredsSave(Vertex *vertex,
     size_t path_index = path->pathIndex(sta);
     const Required req = requireds_[path_index];
     const Required &prev_req = path->required();
-    bool changed = !delayEqual(prev_req, req, sta);
+    bool changed = delayChanged(prev_req, req);
     debugPrint(debug, "search", 3, "required {} save {} -> {}{}",
                path->to_string(sta),
                delayAsString(prev_req, sta),

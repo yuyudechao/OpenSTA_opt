@@ -151,9 +151,9 @@ variable:
 
 string:
 	STRING
-	{ $$ = $1; }
+	{ $$ = std::move($1); }
 |	KEYWORD
-	{ $$ = $1; }
+	{ $$ = std::move($1); }
 	;
 
 attr_value:
@@ -163,12 +163,14 @@ attr_value:
 
 expr:
         expr_term1
+	{ $$ = std::move($1); }
 |	expr_term1 expr_op expr
 	{ $$ = sta::format("{}{}{}", $1, $2, $3); }
 	;
 
 expr_term:
 	string
+	{ $$ = std::move($1); }
 |	FLOAT
 	{ $$ = sta::format("{}", $1); }
 |	'0'
@@ -181,6 +183,7 @@ expr_term:
 
 expr_term1:
 	expr_term
+	{ $$ = std::move($1); }
 |       '!' expr_term
 	{ $$ = "!" + $2; }
 |	expr_term '\''

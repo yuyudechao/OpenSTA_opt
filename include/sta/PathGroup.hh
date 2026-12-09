@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <string>
@@ -107,7 +108,7 @@ protected:
   PathEndSeq path_ends_;
   const MinMax *min_max_;
   bool cmp_slack_;
-  float threshold_;
+  std::atomic<float> threshold_;
 
   std::mutex lock_;
   const StaState *sta_;

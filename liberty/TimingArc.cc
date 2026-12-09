@@ -567,7 +567,8 @@ TimingArc::TimingArc(TimingArcSet *set,
   set_(set),
   from_rf_(from_rf),
   to_rf_(to_rf),
-  model_(model)
+  model_(model),
+  gate_table_model_(dynamic_cast<GateTableModel*>(model))
 {
   index_ = set->addTimingArc(this);
 }
@@ -606,7 +607,9 @@ GateTimingModel *
 TimingArc::gateModel(const Scene *scene,
                      const MinMax *min_max) const
 {
-  return dynamic_cast<GateTimingModel*>(model(scene, min_max));
+  TimingModel *timing_model = model(scene, min_max);
+  return timing_model == gate_table_model_
+    ? gate_table_model_ : dynamic_cast<GateTimingModel*>(timing_model);
 }
 
 GateTableModel *
@@ -619,7 +622,9 @@ GateTableModel *
 TimingArc::gateTableModel(const Scene *scene,
                           const MinMax *min_max) const
 {
-  return dynamic_cast<GateTableModel*>(model(scene, min_max));
+  TimingModel *timing_model = model(scene, min_max);
+  return timing_model == gate_table_model_
+    ? gate_table_model_ : dynamic_cast<GateTableModel*>(timing_model);
 }
 
 CheckTimingModel *

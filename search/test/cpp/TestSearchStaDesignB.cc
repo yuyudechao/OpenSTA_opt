@@ -1701,6 +1701,57 @@ TEST_F(StaDesignTest, BfsIterator) {
   }() ));
 }
 
+class RequeueOnce : public VertexVisitor
+{
+public:
+  RequeueOnce(BfsFwdIterator &iter,
+              std::atomic<int> &visits);
+  VertexVisitor *copy() const override;
+  void visit(Vertex *vertex) override;
+
+private:
+  BfsFwdIterator &iter_;
+  std::atomic<int> &visits_;
+};
+
+RequeueOnce::RequeueOnce(BfsFwdIterator &iter,
+                         std::atomic<int> &visits) :
+  iter_(iter),
+  visits_(visits)
+{
+}
+
+VertexVisitor *
+RequeueOnce::copy() const
+{
+  return new RequeueOnce(iter_, visits_);
+}
+
+void
+RequeueOnce::visit(Vertex *vertex)
+{
+  if (visits_.fetch_add(1) == 0)
+    iter_.enqueue(vertex);
+}
+
+TEST_F(StaDesignTest, BfsRequeueAtCurrentLevel)
+{
+  sta_->ensureLevelized();
+  Vertex *vertex = findVertex("r1/Q");
+  ASSERT_NE(vertex, nullptr);
+  SearchPred1 pred(sta_);
+  for (int threads : {1, 4}) {
+    sta_->setThreadCount(threads);
+    BfsFwdIterator iter(BfsIndex::other, &pred, sta_);
+    std::atomic<int> visits{0};
+    RequeueOnce visitor(iter, visits);
+    iter.enqueue(vertex);
+    EXPECT_EQ(iter.visitParallel(vertex->level(), &visitor), 2);
+    EXPECT_EQ(visits.load(), 2);
+    EXPECT_FALSE(iter.inQueue(vertex));
+  }
+}
+
 // --- ClkInfo accessors ---
 
 TEST_F(StaDesignTest, ClkInfoAccessors3) {

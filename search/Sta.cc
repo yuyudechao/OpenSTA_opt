@@ -30,6 +30,7 @@
 #include <map>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "ArcDelayCalc.hh"
 #include "CheckCapacitances.hh"
@@ -3659,13 +3660,12 @@ Sta::findClkMinPeriod(const Clock *clk,
                       bool include_port_paths)
 {
   searchPreamble();
-  search_->findArrivals();
+  // Path ends compute their required times from the capture clock and check.
+  search_->findAllArrivals();
   VisitPathEnds visit_ends(this);
   MinPeriodEndVisitor min_period_visitor(clk, include_port_paths, this);
-  for (Vertex *vertex : search_->endpoints()) {
-    findRequired(vertex);
+  for (Vertex *vertex : search_->endpoints())
     visit_ends.visitPathEnds(vertex, &min_period_visitor);
-  }
   return min_period_visitor.minPeriod();
 }
 
@@ -3833,6 +3833,25 @@ Sta::setArcDelayAnnotated(Edge *edge,
     graph_delay_calc_->delayInvalid(to);
 }
 
+static Slew
+vertexSlew(Vertex *vertex,
+           const RiseFallBoth *rf,
+           const SceneSeq &scenes,
+           const MinMax *min_max,
+           const StaState *sta)
+{
+  Slew mm_slew = min_max->initValue();
+  for (const Scene *scene : scenes) {
+    DcalcAPIndex ap_index = scene->dcalcAnalysisPtIndex(min_max);
+    for (const RiseFall *rf : rf->range()) {
+      Slew slew = sta->graph()->slew(vertex, rf, ap_index);
+      if (delayGreater(slew, mm_slew, min_max, sta))
+        mm_slew = slew;
+    }
+  }
+  return mm_slew;
+}
+
 Slew
 Sta::slew(Vertex *vertex,
           const RiseFallBoth *rf,
@@ -3840,16 +3859,7 @@ Sta::slew(Vertex *vertex,
           const MinMax *min_max)
 {
   findDelays(vertex);
-  Slew mm_slew = min_max->initValue();
-  for (const Scene *scene : scenes) {
-    DcalcAPIndex ap_index = scene->dcalcAnalysisPtIndex(min_max);
-    for (const RiseFall *rf : rf->range()) {
-      Slew slew = graph_->slew(vertex, rf, ap_index);
-      if (delayGreater(slew, mm_slew, min_max, this))
-        mm_slew = slew;
-    }
-  }
-  return mm_slew;
+  return vertexSlew(vertex, rf, scenes, min_max, this);
 }
 
 ////////////////////////////////////////////////////////////////
@@ -5563,8 +5573,8 @@ Sta::disconnectPinBefore(const Pin *pin)
       while (edge_iter.hasNext()) {
         Edge *edge = edge_iter.next();
         if (edge->role()->isWire()) {
-          deleteEdge(edge);
           const Pin *from_pin = edge->from(graph_)->pin();
+          deleteEdge(edge);
           for (Mode *mode : modes_)
             mode->clkNetwork()->disconnectPinBefore(from_pin);
         }
@@ -5604,6 +5614,8 @@ Sta::deleteEdge(Edge *edge)
   Vertex *to = edge->to(graph_);
   if (!edge->role()->isTimingCheck()) {
     search_->deleteEdgeBefore(edge);
+    if (edge->isWire())
+      graph_delay_calc_->delayInvalid(edge->from(graph_));
     graph_delay_calc_->delayInvalid(to);
     levelize_->relevelizeFrom(to);
     levelize_->deleteEdgeBefore(edge);
@@ -5725,7 +5737,7 @@ Sta::deletePinBefore(const Pin *pin)
           Edge *edge = in_edge_iter.next();
           if (edge->role()->isWire()) {
             Vertex *from = edge->from(graph_);
-            // Only notify to_vertex (from_vertex will be deleted).
+            graph_delay_calc_->delayInvalid(from);
             search_->requiredInvalid(from);
           }
           levelize_->deleteEdgeBefore(edge);
@@ -6364,8 +6376,8 @@ instMaxSlew(const Instance *inst,
     Pin *pin = pin_iter->next();
     if (network->isDriver(pin)) {
       Vertex *vertex = graph->pinDrvrVertex(pin);
-      Slew slew =
-          sta->slew(vertex, RiseFallBoth::riseFall(), sta->scenes(), MinMax::max());
+      Slew slew = vertexSlew(vertex, RiseFallBoth::riseFall(), sta->scenes(),
+                             MinMax::max(), sta);
       if (delayGreater(slew, max_slew, sta))
         max_slew = slew;
     }
@@ -6379,9 +6391,17 @@ Sta::slowDrivers(int count)
 {
   findDelays();
   InstanceSeq insts = network_->leafInstances();
-  sort(insts, [this](const Instance *inst1, const Instance *inst2) {
-    return delayGreater(instMaxSlew(inst1, this), instMaxSlew(inst2, this), this);
-  });
+  if (insts.size() > 1) {
+    std::vector<std::pair<const Instance *, Slew>> slews;
+    slews.reserve(insts.size());
+    for (const Instance *inst : insts)
+      slews.emplace_back(inst, instMaxSlew(inst, this));
+    sort(slews, [this](const auto &lhs, const auto &rhs) {
+      return delayGreater(lhs.second, rhs.second, this);
+    });
+    for (size_t i = 0; i < slews.size(); i++)
+      insts[i] = slews[i].first;
+  }
   insts.resize(count);
   return insts;
 }

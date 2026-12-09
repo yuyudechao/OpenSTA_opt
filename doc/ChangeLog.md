@@ -3,6 +3,21 @@
 This file summarizes user visible changes for each release.
 See [API changes](ApiChanges.md) for changes to the STA API.
 
+## 2026/12/10
+
+Incremental propagation now carries small changes in load slew, arrival time
+and required time through the timing graph. Previously, a change within the
+floating-point comparison tolerance could leave downstream or upstream paths
+with values from the previous analysis.
+
+## 2026/12/09
+
+Incremental timing now recalculates the old driver's delay and slew after a
+load pin is disconnected, moved to another net, or deleted with its instance.
+Previously, paths through the remaining loads could retain stale timing.
+Changing an external port load now also updates reduced parasitics computed
+from a detailed SPEF network, including the wire delay to the port.
+
 ## 2026/11/21
 
 The cmake build no longer enables tclreadline by default because

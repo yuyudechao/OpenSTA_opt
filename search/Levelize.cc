@@ -26,11 +26,12 @@
 
 #include <algorithm>
 #include <cmath>
-#include <deque>
+#include <cstdint>
 #include <limits>
 
 #include "ContainerHelpers.hh"
 #include "Debug.hh"
+#include "DispatchQueue.hh"
 #include "Graph.hh"
 #include "GraphCmp.hh"
 #include "GraphDelayCalc.hh"
@@ -122,19 +123,48 @@ Levelize::findLevels()
   if (observer_)
     observer_->levelsChangedBefore();
 
-  ensureBackEdges();
-  VertexSeq topo_sorted = findTopologicalOrder();
-  assignLevels(topo_sorted);
+  // In an acyclic graph the topological walk itself proves there are no
+  // back edges. Implicit bidirectional arcs need the original traversal.
+  VertexSeq topo_sorted;
+  std::vector<size_t> level_ends;
+  bool acyclic = false;
+  if (!variables_->bidirectInstPathsEnabled()
+      && !debug_->check("levelize", 1) && debug_->statsLevel() == 0) {
+    for (const Mode *mode : modes_)
+      mode->sdc()->ensureInputDelayRefPinEdges();
+    topo_sorted = findTopologicalOrder(true, level_ends);
+    acyclic = topo_sorted.size() == graph_->vertexCount();
+  }
+  if (acyclic)
+    back_edges_valid_ = true;
+  else {
+    ensureBackEdges();
+    topo_sorted = findTopologicalOrder(false, level_ends);
+  }
+  // Each Kahn frontier is one step beyond its latest predecessor. Only assign
+  // these levels directly when they fit in the signed vertex level field.
+  if (acyclic && !level_ends.empty() && level_space_ >= 0
+      && (level_ends.size() - 1) * static_cast<uint64_t>(level_space_)
+             <= Graph::vertex_level_max / 2) {
+    size_t begin = 0;
+    for (size_t i = 0; i < level_ends.size(); i++) {
+      max_level_ = i * level_space_;
+      while (begin < level_ends[i])
+        topo_sorted[begin++]->setLevel(max_level_);
+    }
+  }
+  else
+    assignLevels(topo_sorted);
 
-  // Set level of stranded vertices (constants) to zero.
-  VertexIterator vertex_iter(graph_);
-  while (vertex_iter.hasNext()) {
-    Vertex *vertex = vertex_iter.next();
-    if (vertex->level() == -1)
-      setLevel(vertex, 0);
-    // cleanup
-    vertex->setVisited(false);
-    vertex->setOnPath(false);
+  if (!acyclic || level_space_ < 0) {
+    VertexIterator vertex_iter(graph_);
+    while (vertex_iter.hasNext()) {
+      Vertex *vertex = vertex_iter.next();
+      if (vertex->level() == -1)
+        setLevel(vertex, 0);
+      vertex->setVisited(false);
+      vertex->setOnPath(false);
+    }
   }
   relevelize_from_.clear();
   levelized_ = true;
@@ -248,7 +278,7 @@ Levelize::findBackEdges()
   for (Vertex *vertex : roots) {
     vertex->setVisited(true);
     vertex->setOnPath(true);
-    stack.emplace(vertex, new VertexOutEdgeIterator(vertex, graph_));
+    stack.emplace(vertex, VertexOutEdgeIterator(vertex, graph_));
   }
 
   findBackEdges(path, stack);
@@ -277,17 +307,16 @@ Levelize::findBackEdges(EdgeSeq &path,
 {
   EdgeSet back_edges;
   while (!stack.empty()) {
-    VertexEdgeIterPair vertex_iter = stack.top();
-    const auto &[vertex, edge_iter] = vertex_iter;
-    if (edge_iter->hasNext()) {
-      Edge *edge = edge_iter->next();
+    auto &[vertex, edge_iter] = stack.top();
+    if (edge_iter.hasNext()) {
+      Edge *edge = edge_iter.next();
       if (searchThru(edge)) {
         Vertex *to_vertex = edge->to(graph_);
         if (!to_vertex->visited()) {
           to_vertex->setVisited(true);
           to_vertex->setOnPath(true);
           path.push_back(edge);
-          stack.emplace(to_vertex, new VertexOutEdgeIterator(to_vertex, graph_));
+          stack.emplace(to_vertex, VertexOutEdgeIterator(to_vertex, graph_));
         }
         else if (to_vertex->onPath()) {
           // Found a back edge (loop).
@@ -297,9 +326,8 @@ Levelize::findBackEdges(EdgeSeq &path,
       }
     }
     else {
-      delete edge_iter;
-      stack.pop();
       vertex->setOnPath(false);
+      stack.pop();
       if (!path.empty())
         path.pop_back();
     }
@@ -327,7 +355,7 @@ Levelize::findCycleBackEdges()
       FindBackEdgesStack stack;
       visited.insert(vertex);
       path_vertices.insert(vertex);
-      stack.emplace(vertex, new VertexOutEdgeIterator(vertex, graph_));
+      stack.emplace(vertex, VertexOutEdgeIterator(vertex, graph_));
       EdgeSet back_edges = findBackEdges(path, stack);
       for (Edge *back_edge : back_edges)
         roots_.insert(back_edge->to(graph_));
@@ -354,54 +382,95 @@ Levelize::findUnvisitedVertices()
 ////////////////////////////////////////////////////////////////
 
 VertexSeq
-Levelize::findTopologicalOrder()
+Levelize::findTopologicalOrder(bool find_roots,
+                               std::vector<size_t> &level_ends)
 {
   Stats stats(debug_, report_);
-  std::map<Vertex *, int> in_degree;
-
-  VertexIterator vertex_iter(graph_);
-  while (vertex_iter.hasNext()) {
-    Vertex *vertex = vertex_iter.next();
-    VertexOutEdgeIterator edge_iter(vertex, graph_);
+  std::vector<int> in_degree(graph_->vertexCount() + 1);
+  auto degree = [&in_degree](VertexId id) -> int & {
+    // Deleted vertices can leave holes in the ID space.
+    if (id >= in_degree.size())
+      in_degree.resize(id + 1);
+    return in_degree[id];
+  };
+  auto count_fanins = [&](Vertex *vertex) {
+    int count = 0;
+    VertexInEdgeIterator edge_iter(vertex, graph_);
     while (edge_iter.hasNext()) {
-      Edge *edge = edge_iter.next();
-      Vertex *to_vertex = edge->to(graph_);
-      if (searchThru(edge))
-        in_degree[to_vertex] += 1;
+      if (searchThru(edge_iter.next()))
+        count++;
+    }
+    vertex->setLevel(-1);
+    vertex->setVisited(false);
+    vertex->setOnPath(false);
+    return count;
+  };
+  auto count_edges = [&](Vertex *vertex) {
+    if (find_roots) {
+      int count = count_fanins(vertex);
+      degree(graph_->id(vertex)) = count;
+      if (count == 0)
+        roots_.insert(vertex);
+    }
+    else {
+      VertexOutEdgeIterator edge_iter(vertex, graph_);
+      while (edge_iter.hasNext()) {
+        Edge *edge = edge_iter.next();
+        if (searchThru(edge))
+          degree(edge->to())++;
+      }
+    }
+  };
+  size_t count = graph_->vertexCount();
+  if (find_roots && graph_->initial_vertex_table_
+      && thread_count_ > 1 && count >= 2048) {
+    constexpr size_t chunk_size = 1024;
+    for (size_t begin = 1; begin <= count; begin += chunk_size) {
+      size_t end = std::min(count + 1, begin + chunk_size);
+      dispatch_queue_->dispatch([&, begin, end](size_t) {
+        for (size_t id = begin; id < end; id++)
+          in_degree[id] = count_fanins(graph_->vertex(id));
+      });
+    }
+    dispatch_queue_->finishTasks();
+    for (size_t id = 1; id <= count; id++) {
+      if (in_degree[id] == 0)
+        roots_.insert(roots_.end(), graph_->vertex(id));
     }
   }
-
-  std::deque<Vertex *> queue;
-  for (Vertex *root : roots_)
-    queue.push_back(root);
+  else if (graph_->initial_vertex_table_) {
+    for (size_t id = 1; id <= count; id++)
+      count_edges(graph_->vertex(id));
+  }
+  else {
+    VertexIterator iter(graph_);
+    while (iter.hasNext())
+      count_edges(iter.next());
+  }
 
   VertexSeq topo_order;
-  while (!queue.empty()) {
-    Vertex *vertex = queue.front();
-    queue.pop_front();
-    topo_order.push_back(vertex);
+  topo_order.reserve(graph_->vertexCount());
+  topo_order.insert(topo_order.end(), roots_.begin(), roots_.end());
+  size_t level_end = topo_order.size();
+  for (size_t i = 0; i < topo_order.size(); i++) {
+    Vertex *vertex = topo_order[i];
     VertexOutEdgeIterator edge_iter(vertex, graph_);
     while (edge_iter.hasNext()) {
       Edge *edge = edge_iter.next();
-      Vertex *to_vertex = edge->to(graph_);
-      if (searchThru(edge)) {
-        const auto &to_degree_itr = in_degree.find(to_vertex);
-        int &to_in_degree = to_degree_itr->second;
-        to_in_degree -= 1;
-        if (to_in_degree == 0)
-          queue.push_back(to_vertex);
-      }
+      if (searchThru(edge) && --degree(edge->to()) == 0)
+        topo_order.push_back(edge->to(graph_));
     }
     // Levelize bidirect driver as if it was a fanout of the bidirect load.
     const Pin *pin = vertex->pin();
     if (graph_delay_calc_->bidirectDrvrSlewFromLoad(pin)
         && !vertex->isBidirectDriver()) {
       Vertex *to_vertex = graph_->pinDrvrVertex(pin);
-      const auto &degree_itr = in_degree.find(to_vertex);
-      int &in_degree = degree_itr->second;
-      in_degree -= 1;
-      if (in_degree == 0)
-        queue.push_back(to_vertex);
+      if (--degree(graph_->id(to_vertex)) == 0)
+        topo_order.push_back(to_vertex);
+    }
+    if (find_roots && i + 1 == level_end) {
+      level_ends.push_back(level_end);
+      level_end = topo_order.size();
     }
   }
 
@@ -409,7 +478,7 @@ Levelize::findTopologicalOrder()
     VertexIterator vertex_iter(graph_);
     while (vertex_iter.hasNext()) {
       Vertex *vertex = vertex_iter.next();
-      if (in_degree[vertex] != 0)
+      if (degree(graph_->id(vertex)) != 0)
         debugPrint(debug_, "levelize", 2, "topological sort missing {}",
                    vertex->to_string(this));
     }

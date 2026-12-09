@@ -54,6 +54,8 @@ static constexpr EdgeId edge_id_null = object_id_null;
 static constexpr ObjectIdx edge_idx_null = object_id_null;
 static constexpr ObjectIdx vertex_idx_null = object_idx_null;
 
+struct GraphBuildEdge;
+
 // The graph acts as a BUILDER for the graph vertices and edges.
 class Graph : public StaState
 {
@@ -204,7 +206,9 @@ protected:
                      bool is_reg_clk);
   void makeEdgeArcDelays(Edge *edge);
   void makeWireEdgesFromPin(const Pin *drvr_pin,
-                            PinSet &visited_drvrs);
+                            PinSet &visited_drvrs,
+                            PinSeq &drvrs,
+                            PinSeq &loads);
   bool isIsolatedNet(PinSeq &drvrs,
                      PinSeq &loads) const;
   bool isPassiveBidirectDrvr(const Pin *drvr_pin) const;
@@ -224,6 +228,8 @@ protected:
   void initArcDelays(Edge *edge);
   void removeDelayAnnotated(Edge *edge);
 
+  // OpenROAD fork: the initial pin walk allocates consecutive vertex IDs.
+  bool initial_vertex_table_{false};
   VertexTable *vertices_{nullptr};
   EdgeTable *edges_{nullptr};
   // Bidirect pins are split into two vertices:
@@ -237,11 +243,30 @@ protected:
   VertexSet reg_clk_vertices_;
   DcalcAPIndex ap_count_;
 
+private:
+  template <typename Visit>
+  void visitBuildBatches(size_t count,
+                         Visit visit);
+  void makeInstanceVertices(const InstanceSeq &instances);
+  void makeCellEdges(const InstanceSeq &instances);
+  void makeEdgeBatches(const std::vector<std::vector<GraphBuildEdge>> &batches);
+  void initVertex(Vertex *vertex,
+                  Pin *pin,
+                  bool bidirect,
+                  bool reg_clk);
+  void initEdge(Edge *edge,
+                Vertex *from,
+                Vertex *to,
+                TimingArcSet *arc_set);
+  bool makeSingleDriverWireEdges();
+
   friend class Vertex;
   friend class VertexIterator;
   friend class VertexInEdgeIterator;
   friend class VertexOutEdgeIterator;
   friend class MakeEdgesThruHierPin;
+  friend class Search;
+  friend class Levelize;
 };
 
 // Each Vertex corresponds to one network pin.

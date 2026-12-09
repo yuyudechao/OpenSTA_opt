@@ -12,6 +12,7 @@ sta_module_tests("parasitics"
     gcd_spef
     manual
     pi_pole_residue
+    port_load
     reduce
     reduce_dcalc
     spef

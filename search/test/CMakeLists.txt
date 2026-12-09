@@ -29,6 +29,7 @@ sta_module_tests("search"
     genclk_property_report
     icg_tied_enable
     ideal_clk_requireds
+    incremental_propagation
     json_unconstrained
     latch
     latch_timing

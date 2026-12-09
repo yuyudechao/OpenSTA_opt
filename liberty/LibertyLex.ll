@@ -49,6 +49,7 @@ typedef sta::LibertyParse::token token;
 %option prefix="Liberty"
 %option noyywrap
 %option never-interactive
+%option full ecs 8bit
 %option stack
 %option yylineno
 /* %option debug */
@@ -134,14 +135,14 @@ EOL \r?\n
 
 <qstring>\" {
 	BEGIN(INITIAL);
-	yylval->emplace<std::string>(token_);
+	yylval->emplace<std::string>(std::move(token_));
 	return token::STRING;
 	}
 
 <qstring>{EOL} {
 	error("unterminated string constant");
 	BEGIN(INITIAL);
-        yylval->emplace<std::string>(token_);
+        yylval->emplace<std::string>(std::move(token_));
 	return token::STRING;
 	}
 

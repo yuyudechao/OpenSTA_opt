@@ -25,6 +25,9 @@
 
 #include "Bfs.hh"
 
+#include <algorithm>
+#include <atomic>
+
 #include "Debug.hh"
 #include "DispatchQueue.hh"
 #include "Graph.hh"
@@ -163,17 +166,23 @@ BfsIterator::visitParallel(Level to_level,
     else {
       std::vector<VertexVisitor *> visitors;
       visitors.reserve(thread_count_);
-      for (size_t k = 0; k < thread_count_; k++)
-        visitors.push_back(visitor->copy());
+      for (size_t k = 0; k < thread_count; k++) {
+        VertexVisitor *worker = visitor->copy();
+        worker->bfs_ = this;
+        visitors.push_back(worker);
+      }
+      VertexSeq batch;
       while (levelLessOrEqual(first_level_, last_level_)
              && levelLessOrEqual(first_level_, to_level)) {
         VertexSeq &level_vertices = queue_[first_level_];
         Level level = first_level_;
         incrLevel(first_level_);
         if (!level_vertices.empty()) {
-          size_t vertex_count = level_vertices.size();
-          if (vertex_count < thread_count) {
-            for (Vertex *vertex : level_vertices) {
+          // Enqueues at this level belong to the next visit to the level.
+          batch.swap(level_vertices);
+          size_t vertex_count = batch.size();
+          if (vertex_count < 32) {
+            for (Vertex *vertex : batch) {
               if (vertex) {
                 checkLevel(vertex, level);
                 vertex->setBfsInQueue(bfs_index_, false);
@@ -183,10 +192,12 @@ BfsIterator::visitParallel(Level to_level,
           }
           else {
             // ---- OpenROAD fork: BFS chunked dispatch (begin) ----
-            visitLevelChunked(level_vertices, level, visitors);
+            visitLevelChunked(batch, level, visitors);
             // ---- OpenROAD fork: BFS chunked dispatch (end) ----
           }
-          level_vertices.clear();
+          batch.clear();
+          if (level_vertices.empty())
+            batch.swap(level_vertices);
           visit_count += vertex_count;
         }
       }
@@ -200,20 +211,36 @@ BfsIterator::visitParallel(Level to_level,
 void
 BfsIterator::enqueue(Vertex *vertex)
 {
+  enqueue(vertex, nullptr);
+}
+
+void
+BfsIterator::enqueue(Vertex *vertex,
+                     VertexVisitor *visitor)
+{
   debugPrint(debug_, "bfs", 2, "enqueue {}", vertex->to_string(this));
   if (!vertex->bfsInQueue(bfs_index_)) {
-    Level level = vertex->level();
-    LockGuard lock(queue_lock_);
-    if (!vertex->bfsInQueue(bfs_index_)) {
-      vertex->setBfsInQueue(bfs_index_, true);
-      queue_[level].push_back(vertex);
-
-      if (levelLess(last_level_, level))
-        last_level_ = level;
-      if (levelLess(level, first_level_))
-        first_level_ = level;
+    if (visitor && visitor->bfs_ == this) {
+      if (vertex->trySetBfsInQueue(bfs_index_))
+        visitor->pending_vertices_.push_back(vertex);
+    }
+    else {
+      LockGuard lock(queue_lock_);
+      if (vertex->trySetBfsInQueue(bfs_index_))
+        enqueueMarked(vertex);
     }
   }
+}
+
+void
+BfsIterator::enqueueMarked(Vertex *vertex)
+{
+  Level level = vertex->level();
+  queue_[level].push_back(vertex);
+  if (levelLess(last_level_, level))
+    last_level_ = level;
+  if (levelLess(level, first_level_))
+    first_level_ = level;
 }
 
 bool
@@ -326,30 +353,38 @@ BfsIterator::visitLevelChunked(VertexSeq &level_vertices,
                                Level level,
                                std::vector<VertexVisitor *> &visitors)
 {
-  // Tasks read level_vertices in place and unlocked. This relies on
-  // visitors never enqueuing at the current level (they only enqueue
-  // fanout/fanin, which levelize places at a higher/lower level).
-  // Chunk size vs. runtime is U-shaped; 8 is the smallest size at the
-  // bottom of the curve.
-  constexpr size_t chunk_size = 8;
   size_t vertex_count = level_vertices.size();
-  BfsIndex bfs_index = bfs_index_;
-  for (size_t from = 0; from < vertex_count; from += chunk_size) {
-    size_t to = (from + chunk_size < vertex_count) ? from + chunk_size : vertex_count;
-    dispatch_queue_->dispatch([this, &level_vertices, from, to, level,
-                               bfs_index, &visitors](int thread_id) {
-      VertexVisitor *thread_visitor = visitors[thread_id];
+  constexpr size_t chunk_size = 16;
+  size_t task_count = std::min(visitors.size(),
+                               (vertex_count + chunk_size - 1) / chunk_size);
+  std::atomic<size_t> next{0};
+  auto visit_chunks = [&](VertexVisitor *worker) {
+    for (size_t from = next.fetch_add(chunk_size, std::memory_order_relaxed);
+         from < vertex_count;
+         from = next.fetch_add(chunk_size, std::memory_order_relaxed)) {
+      size_t to = std::min(from + chunk_size, vertex_count);
       for (size_t i = from; i < to; i++) {
         Vertex *vertex = level_vertices[i];
         if (vertex) {
           checkLevel(vertex, level);
-          vertex->setBfsInQueue(bfs_index, false);
-          thread_visitor->visit(vertex);
+          vertex->setBfsInQueue(bfs_index_, false);
+          worker->visit(vertex);
         }
       }
+    }
+  };
+  for (size_t task = 1; task < task_count; task++) {
+    dispatch_queue_->dispatch([&visit_chunks, worker = visitors[task]](size_t) {
+      visit_chunks(worker);
     });
   }
+  visit_chunks(visitors[0]);
   dispatch_queue_->finishTasks();
+  for (VertexVisitor *visitor : visitors) {
+    for (Vertex *vertex : visitor->pending_vertices_)
+      enqueueMarked(vertex);
+    visitor->pending_vertices_.clear();
+  }
 }
 // ---- OpenROAD fork: BFS chunked dispatch (end) ----
 

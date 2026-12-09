@@ -251,7 +251,8 @@ searchThruSimEdge(const Vertex *vertex,
                   const RiseFall *rf,
                   const Mode *mode)
 {
-  LogicValue sim_value = mode->sim()->simValue(vertex->pin());
+  LogicValue sim_value = vertex->isBidirectDriver()
+    ? mode->sim()->simValue(vertex->pin()) : mode->sim()->simValue(vertex);
   switch (sim_value) {
   case LogicValue::rise:
     return rf == RiseFall::rise();

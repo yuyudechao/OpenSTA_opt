@@ -54,9 +54,11 @@
 #include "Liberty.hh"
 #include "LibertyClass.hh"
 #include "MinMax.hh"
+#include "Mode.hh"
 #include "Mutex.hh"
 #include "Network.hh"
 #include "NetworkClass.hh"
+#include "Parasitics.hh"
 #include "PatternMatch.hh"
 #include "PinPair.hh"
 #include "PortDelay.hh"
@@ -193,6 +195,7 @@ Sdc::~Sdc()
 void
 Sdc::clear()
 {
+  removeNetLoadCaps();
   deleteConstraints();
   propagated_clk_pins_.clear();
   clocks_.clear();
@@ -335,8 +338,6 @@ Sdc::deleteConstraints()
   clearGroupPathMap();
   deleteDeratingFactors();
 
-  removeNetLoadCaps();
-
   clk_sense_map_.clear();
 
   for (size_t mm_index : MinMax::rangeIndex())
@@ -352,9 +353,32 @@ Sdc::searchPreamble()
   ensureClkGroupExclusions();
 }
 
+static void
+invalidatePortReduction(const Port *port,
+                        const MinMax *min_max,
+                        const Sdc *sdc)
+{
+  const Mode *mode = sdc->mode();
+  Network *network = sdc->network();
+  if (mode && network && network->topInstance()) {
+    for (const Scene *scene : mode->scenes()) {
+      Parasitics *parasitics = scene->parasitics(min_max);
+      if (parasitics && parasitics->haveParasitics()) {
+        const Pin *pin = network->findPin(network->topInstance(), port);
+        if (pin)
+          parasitics->loadPinCapacitanceChanged(pin);
+      }
+    }
+  }
+}
+
 void
 Sdc::removeNetLoadCaps()
 {
+  for (const auto &[port, cap] : port_ext_cap_map_) {
+    for (const MinMax *min_max : MinMax::range())
+      invalidatePortReduction(port, min_max, this);
+  }
   net_wire_cap_map_.clear();
   drvr_pin_wire_cap_map_.clear();
   port_ext_cap_map_.clear();
@@ -695,11 +719,10 @@ Sdc::hasAnnotatedDelay(const Pin *from_pin,
                        const Pin *to_pin,
                        const TimingArcSet *arc_set) const
 {
-  for (TimingArc *arc : arc_set->arcs()) {
-    if (annotated_delays_.contains({from_pin, to_pin, arc}))
-      return true;
-  }
-  return false;
+  return !annotated_delays_.empty()
+         && std::ranges::any_of(arc_set->arcs(), [&](TimingArc *arc) {
+              return annotated_delays_.contains({from_pin, to_pin, arc});
+            });
 }
 
 bool
@@ -1589,7 +1612,14 @@ Sdc::isLeafPinNonGeneratedClock(const Pin *pin) const
 ClockSet *
 Sdc::findLeafPinClocks(const Pin *pin) const
 {
-  return findKey(clock_leaf_pin_map_, pin);
+  ClockSet *clks;
+  if (clock_leaf_pin_map_.size() == 1) {
+    const auto &[clk_pin, pin_clks] = *clock_leaf_pin_map_.begin();
+    clks = pin == clk_pin ? pin_clks : nullptr;
+  }
+  else
+    clks = findKey(clock_leaf_pin_map_, pin);
+  return clks;
 }
 
 ClockSet *
@@ -3427,6 +3457,7 @@ Sdc::setPortExtPinCap(const Port *port,
 {
   PortExtCap &port_cap = port_ext_cap_map_[port];
   port_cap.setPinCap(port, cap, rf, min_max);
+  invalidatePortReduction(port, min_max, this);
 }
 
 void
@@ -3437,6 +3468,7 @@ Sdc::setPortExtWireCap(const Port *port,
 {
   PortExtCap &port_cap = port_ext_cap_map_[port];
   port_cap.setWireCap(port, cap, rf, min_max);
+  invalidatePortReduction(port, min_max, this);
 }
 
 const PortExtCap *
@@ -3968,14 +4000,16 @@ Sdc::isDisabled(const Edge *edge) const
 bool
 Sdc::isDisabledConstraint(const Edge *edge) const
 {
-  Pin *from_pin = edge->from(graph_)->pin();
-  Pin *to_pin = edge->to(graph_)->pin();
-  const Instance *inst = network_->instance(from_pin);
-  TimingArcSet *arc_set = edge->timingArcSet();
-  return isDisabled(inst, from_pin, to_pin, edge->role())
-    || isDisabled(edge)
-    || isDisabledWire(from_pin, to_pin)
-    || isDisabled(arc_set);
+  bool disabled = isDisabled(edge);
+  if (!disabled && (!disabled_inst_ports_.empty() || !disabled_cell_ports_.empty()
+                    || !disabled_wire_edges_.empty())) {
+    Pin *from_pin = edge->from(graph_)->pin();
+    Pin *to_pin = edge->to(graph_)->pin();
+    disabled = isDisabledWire(from_pin, to_pin)
+      || isDisabled(network_->instance(from_pin), from_pin, to_pin, edge->role())
+      || isDisabled(edge->timingArcSet());
+  }
+  return disabled;
 }
 
 class DisableEdgesThruHierPin : public HierPinThruVisitor
@@ -4059,11 +4093,10 @@ Sdc::removeDisable(Pin *pin)
 bool
 Sdc::isDisabledConstraint(const Pin *pin) const
 {
-  Port *port = network_->port(pin);
-  LibertyPort *lib_port = network_->libertyPort(pin);
   return disabled_pins_.contains(pin)
-    || disabled_ports_.contains(port)
-    || disabled_lib_ports_.contains(lib_port);
+    || (!disabled_ports_.empty() && disabled_ports_.contains(network_->port(pin)))
+    || (!disabled_lib_ports_.empty()
+        && disabled_lib_ports_.contains(network_->libertyPort(pin)));
 }
 
 bool

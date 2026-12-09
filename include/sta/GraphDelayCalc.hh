@@ -42,6 +42,7 @@ class DelayCalcObserver;
 class MultiDrvrNet;
 class FindVertexDelays;
 class NetCaps;
+class DriverNetCaps;
 class SearchPred;
 
 using MultiDrvrNetMap = std::map<const Vertex*, MultiDrvrNet*>;
@@ -158,6 +159,7 @@ protected:
                       const RiseFall *rf,
                       const Scene *scene,
                       const MinMax *min_max,
+                      const LoadPinIndexMap &load_pin_index_map,
                       ArcDelayCalc *arc_delay_calc);
   void seedNoDrvrCellSlew(Vertex *drvr_vertex,
                           const Pin *drvr_pin,
@@ -165,6 +167,7 @@ protected:
                           const InputDrive *drive,
                           const Scene *scene,
                           const MinMax *min_max,
+                          const LoadPinIndexMap &load_pin_index_map,
                           ArcDelayCalc *arc_delay_calc);
   void seedLoadSlew(Vertex *vertex);
   void setInputPortWireDelays(Vertex *vertex);
@@ -177,6 +180,7 @@ protected:
                             const LibertyPort *to_port,
                             const Scene *scene,
                             const MinMax *min_max,
+                            const LoadPinIndexMap &load_pin_index_map,
                             ArcDelayCalc *arc_delay_calc);
   LibertyPort *driveCellDefaultFromPort(const LibertyCell *cell,
                                         const LibertyPort *to_port);
@@ -188,6 +192,7 @@ protected:
                          float from_slew,
                          const Scene *scene,
                          const MinMax *min_max,
+                         const LoadPinIndexMap &load_pin_index_map,
                          ArcDelayCalc *arc_delay_calc);
   void findDriverDelays(Vertex *drvr_vertex,
                         ArcDelayCalc *arc_delay_calc,
@@ -208,6 +213,7 @@ protected:
                             Edge *edge,
                             ArcDelayCalc *arc_delay_calc,
                             const LoadPinIndexMap &load_pin_index_map,
+                            DriverNetCaps &net_caps,
                             // Return values.
                             RiseFallExists &drvr_slew_set,
                             RiseFallExists &load_slew_set);
@@ -218,7 +224,8 @@ protected:
                            const Scene *scene,
                            const MinMax *min_max,
                            ArcDelayCalc *arc_delay_calc,
-                           const LoadPinIndexMap &load_pin_index_map);
+                           const LoadPinIndexMap &load_pin_index_map,
+                           DriverNetCaps *net_caps);
   ArcDcalcArgSeq makeDcalcArgs(Vertex *drvr_vertex,
                                const MultiDrvrNet *multi_drvr,
                                Edge *edge,
@@ -238,16 +245,18 @@ protected:
   void zeroUnsetLoadSlews(const LoadPinIndexMap &load_pin_index_map,
                           RiseFallExists &load_slew_set);
   void findVertexDelay(Vertex *vertex,
-                       ArcDelayCalc *arc_delay_calc);
+                       ArcDelayCalc *arc_delay_calc,
+                       FindVertexDelays *visitor = nullptr);
   DrvrLoadSlews loadSlews(const LoadPinIndexMap &load_pin_index_map);
-  void enqueueCheckEdges(Vertex *vertex);
+  void enqueueCheckEdges(Vertex *vertex,
+                         FindVertexDelays *visitor);
   bool loadSlewChanged(Vertex *load_vertex,
                        DrvrLoadSlews &load_slews_prev,
                        const LoadPinIndexMap &load_pin_index_map);
   bool annotateDelaysSlews(Edge *edge,
                            const TimingArc *arc,
                            ArcDcalcResult &dcalc_result,
-                           const LoadPinIndexMap &load_pin_index_map,
+                           const LoadPinIndexMap *shared_load_indices,
                            const Scene *scene,
                            const MinMax *min_max);
 
@@ -276,7 +285,7 @@ protected:
   void annotateLoadDelays(Vertex *drvr_vertex,
                           const RiseFall *drvr_rf,
                           ArcDcalcResult &dcalc_result,
-                          const LoadPinIndexMap &load_pin_index_map,
+                          const LoadPinIndexMap *shared_load_indices,
                           const ArcDelay &extra_delay,
                           bool merge,
                           const Scene *scene,
@@ -312,7 +321,8 @@ protected:
                      // Return values.
                      float &pin_cap,
                      float &wire_cap,
-                     const Parasitic *&parasitic) const;
+                     const Parasitic *&parasitic,
+                     DriverNetCaps *net_caps = nullptr) const;
   void netCaps(const Pin *drvr_pin,
                const RiseFall *rf,
                const Scene *scene,
@@ -334,8 +344,6 @@ protected:
   EdgeSet invalid_check_edges_;
   // Latch D->Q edges with invalid delays.
   EdgeSet invalid_latch_edges_;
-  // shared by invalid_check_edges_ and invalid_latch_edges_
-  std::mutex invalid_edge_lock_;
   SearchPred *search_pred_;
   SearchPred *search_non_latch_pred_;
   BfsFwdIterator *iter_;
