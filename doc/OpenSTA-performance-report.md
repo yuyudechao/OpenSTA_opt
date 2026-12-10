@@ -6,7 +6,7 @@
 
 ## JPEG 全设计实测
 
-设计为 Sky130 HD 综合后的 `jpeg_encoder`，时钟周期 5.5 ns，使用 FF、−40 °C、1.95 V 的 Liberty 库和设计自带的 SDC。时序图有 146,024 个顶点和 480,286 条时序弧。此 JPEG 用例没有 SPEF，以下耗时对应综合网表时序分析。输入文件见 [Liberty](../test/sky130hd/sky130_fd_sc_hd__ff_n40C_1v95.lib)、[Verilog](../test/sky130hd/designs/jpeg.v) 和 [SDC](../test/sky130hd/designs/jpeg.sdc)。
+设计为 Sky130 HD 综合后的 `jpeg_encoder`，时钟周期 5.5 ns，使用 FF、−40 °C、1.95 V 的 Liberty 库和设计自带的 SDC。时序图有 146,024 个顶点和 480,286 条时序弧。此 JPEG 用例没有 SPEF，以下耗时对应综合网表时序分析。输入文件见 [Liberty](https://github.com/yuyudechao/OpenSTA_opt/blob/862299c30671443cf04792dff3a7f7efac3883d0/test/sky130hd/sky130_fd_sc_hd__ff_n40C_1v95.lib)、[Verilog](https://github.com/yuyudechao/OpenSTA_opt/blob/862299c30671443cf04792dff3a7f7efac3883d0/test/sky130hd/designs/jpeg.v) 和 [SDC](https://github.com/yuyudechao/OpenSTA_opt/blob/862299c30671443cf04792dff3a7f7efac3883d0/test/sky130hd/designs/jpeg.sdc)。
 
 “全流程”从读 Liberty 前开始计时，包含读网表、链接、读约束、首次 `report_checks`、`report_tns` 和 `report_wns`。“首次检查”仅计第一次 `report_checks`，包含这次调用触发的建图、分层、延迟计算和路径传播。表中加速比均为同一线程数下原版耗时中位数除以新版耗时中位数。
 
@@ -22,7 +22,7 @@
 - **新版从 1 线程增至 16 线程**，首次检查加速 3.62 倍，全流程加速 1.38 倍。新版 16 线程下，读 Liberty 的中位耗时为 663.2 ms，读网表和链接分别为 175.9 和 110.6 ms。这三步合占全流程约 80.8%，限制了增加线程对整次作业的收益。
 - 按**命令行作业**计时，计入 `sta` 的进程启动和退出，同为 16 线程时，原版为 2.063 s，新版为 1.232 s，加速 1.67 倍。
 
-实现上，新版按实例及单驱动网络分批建图，并行统计各顶点的入度，复用拓扑遍历得到的层次。延迟计算在一次驱动端求值期间复用网络电容，传播时分批将待访问顶点加入队列。这些改动直接作用于首次检查。实现见 [建图](../graph/Graph.cc)、[分层](../search/Levelize.cc)、[延迟计算](../dcalc/GraphDelayCalc.cc) 和 [传播队列](../search/Bfs.cc)。
+实现上，新版按实例及单驱动网络分批建图，并行统计各顶点的入度，复用拓扑遍历得到的层次。延迟计算在一次驱动端求值期间复用网络电容，传播时分批将待访问顶点加入队列。这些改动直接作用于首次检查。实现见 [建图](https://github.com/yuyudechao/OpenSTA_opt/blob/862299c30671443cf04792dff3a7f7efac3883d0/graph/Graph.cc)、[分层](https://github.com/yuyudechao/OpenSTA_opt/blob/862299c30671443cf04792dff3a7f7efac3883d0/search/Levelize.cc)、[延迟计算](https://github.com/yuyudechao/OpenSTA_opt/blob/862299c30671443cf04792dff3a7f7efac3883d0/dcalc/GraphDelayCalc.cc) 和 [传播队列](https://github.com/yuyudechao/OpenSTA_opt/blob/862299c30671443cf04792dff3a7f7efac3883d0/search/Bfs.cc)。
 
 ## 三项增量时序修复
 
@@ -30,9 +30,9 @@
 
 | 触发条件 | 原版的可观察误差 | 新版的处理与验证 |
 | --- | --- | --- |
-| 断开负载引脚、移接到另一条网，或删除负载实例 | 原驱动端的负载已经减小，剩余扇出仍可能使用旧延迟。Nangate45 缓冲器用例断开一个负载后，增量 WNS 为 −23.853743 ps，从头计算为 −16.524453 ps。 | 将原驱动端加入重新计算范围。断开、移接、删除三种编辑均核对剩余扇出的时序。[回归用例](../graph/test/graph_disconnect_load.tcl) |
-| 保留详细 SPEF，首次分析后修改输出端口负载 | 由旧负载推导的 π 型寄生模型继续生效。GCD 的 `resp_msg[15]` 建立时间 slack 为 −0.493739277 ns，从头计算为 −0.592915058 ns，原版高估约 99.176 ps。 | 使受影响且可从详细网络重建的模型失效，按新负载重新求值。回归同时覆盖 `-pin_load`、`-wire_load`、手工指定模型和读入时已约化的模型。[回归用例](../parasitics/test/parasitics_port_load.tcl) |
-| 增量传播遇到低于原浮点比较容差的变化 | 修复上述寄生缓存后，GCD + SPEF 仍有 2 个弧延迟、30 个到达时间、27 个要求时间和 48 个 slack 与从头计算不同。最大残差为 3.552714 fs，位于 `_328_/A1`。 | 对负载 slew、到达时间和要求时间，按已存浮点分量的位值判断是否继续传播。在相同编辑下，上述差异全部消除。[更新判断](../dcalc/DelayChange.hh) · [回归用例](../search/test/search_incremental_propagation.tcl) |
+| 断开负载引脚、移接到另一条网，或删除负载实例 | 原驱动端的负载已经减小，剩余扇出仍可能使用旧延迟。Nangate45 缓冲器用例断开一个负载后，增量 WNS 为 −23.853743 ps，从头计算为 −16.524453 ps。 | 将原驱动端加入重新计算范围。断开、移接、删除三种编辑均核对剩余扇出的时序。[回归用例](https://github.com/yuyudechao/OpenSTA_opt/blob/862299c30671443cf04792dff3a7f7efac3883d0/graph/test/graph_disconnect_load.tcl) |
+| 保留详细 SPEF，首次分析后修改输出端口负载 | 由旧负载推导的 π 型寄生模型继续生效。GCD 的 `resp_msg[15]` 建立时间 slack 为 −0.493739277 ns，从头计算为 −0.592915058 ns，原版高估约 99.176 ps。 | 使受影响且可从详细网络重建的模型失效，按新负载重新求值。回归同时覆盖 `-pin_load`、`-wire_load`、手工指定模型和读入时已约化的模型。[回归用例](https://github.com/yuyudechao/OpenSTA_opt/blob/862299c30671443cf04792dff3a7f7efac3883d0/parasitics/test/parasitics_port_load.tcl) |
+| 增量传播遇到低于原浮点比较容差的变化 | 修复上述寄生缓存后，GCD + SPEF 仍有 2 个弧延迟、30 个到达时间、27 个要求时间和 48 个 slack 与从头计算不同。最大残差为 3.552714 fs，位于 `_328_/A1`。 | 对负载 slew、到达时间和要求时间，按已存浮点分量的位值判断是否继续传播。在相同编辑下，上述差异全部消除。[更新判断](https://github.com/yuyudechao/OpenSTA_opt/blob/862299c30671443cf04792dff3a7f7efac3883d0/dcalc/DelayChange.hh) · [回归用例](https://github.com/yuyudechao/OpenSTA_opt/blob/862299c30671443cf04792dff3a7f7efac3883d0/search/test/search_incremental_propagation.tcl) |
 
 为区分后两项修复，在 GCD + SPEF 上用独立进程从头计算作为参照。原版有 2,809 个路径状态的 slack 存在差异，最大绝对误差为 179.492 ps。只把寄生缓存修复移植到原版，差异降到 48 个，最大为 3.553 fs。使用同时修复传播判断的新版，全图差异为零。独立进程这一点很重要，原版在同一进程内仅清除时序延迟再重算时，两次计算会共用同一份过期寄生模型。
 
@@ -45,7 +45,7 @@
 
 ## 复测方法
 
-两版使用 GCC 13.3.0、相同的 CMake Release 编译参数（`-O3 -DNDEBUG`、LTO）及 CUDD。原版从 `git archive 97072f9b` 导出的源码单独编译。测量在 Intel Xeon Gold 6146 上串行执行，两版轮换先后顺序，每种配置固定到同一 NUMA 节点上的相同 CPU。每个“版本 × 线程数”先预热一次，再测 10 次，每次启动新进程，保留操作系统文件缓存。16 线程首次检查的第 25～75 百分位区间为原版 739.9–767.3 ms、新版 178.7–185.4 ms。
+两版使用 GCC 13.3.0、相同的 CMake Release 编译参数（`-O3 -DNDEBUG`、LTO）及 CUDD。原版从 `git archive 97072f9b` 导出的源码单独编译。测量在 Xeon Gold 6146 上串行执行，两版轮换先后顺序，每种配置固定到同一 NUMA 节点上的相同 CPU。每个“版本 × 线程数”先预热一次，再测 10 次，每次启动新进程，保留操作系统文件缓存。16 线程首次检查的第 25～75 百分位区间为原版 739.9–767.3 ms、新版 178.7–185.4 ms。
 
 本次测量的新版 `build/sta` 的 SHA-256 为 `1b32f582fe559d93b461b6c92b5b226cb55eeb17b2514e1dc7e9468898e0b937`。
 
