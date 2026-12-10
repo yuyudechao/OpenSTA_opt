@@ -49,6 +49,7 @@ typedef sta::SpefParse::token token;
 %option prefix="Spef"
 %option noyywrap
 %option never-interactive
+%option full ecs 8bit
 %option stack
 %option yylineno
 %option debug
@@ -90,6 +91,13 @@ INDEX   "*"{POS_INTEGER}
 
 %%
 
+    if (fragment_) {
+      fragment_ = false;
+      loc->lines(yylineno - 1);
+      loc->step();
+      return token::NET_FRAGMENT;
+    }
+
 "*BUS_DELIMITER" { return token::BUS_DELIMITER; }
 "*C2_R1_C1" { return token::C2_R1_C1; }
 "*C" { return token::KW_C; }
@@ -106,7 +114,7 @@ INDEX   "*"{POS_INTEGER}
 "*DIVIDER" { return token::DIVIDER; }
 "*DRIVER" { return token::DRIVER; }
 "*D_NET" { return token::D_NET; }
-"*D_PNET" { return token::D_PNET; }
+"*D_PNET" { reader_->requireSerial(); return token::D_PNET; }
 "*D" { return token::KW_D; }
 "*END" { return token::END; }
 "*GROUND_NETS" { return token::GROUND_NETS; }
@@ -127,8 +135,8 @@ INDEX   "*"{POS_INTEGER}
 "*Q" { return token::KW_Q; }
 "*RC" { return token::RC; }
 "*RES" { return token::RES; }
-"*R_NET" { return token::R_NET; }
-"*R_PNET" { return token::R_PNET; }
+"*R_NET" { reader_->requireSerial(); return token::R_NET; }
+"*R_PNET" { reader_->requireSerial(); return token::R_PNET; }
 "*R_UNIT" { return token::R_UNIT; }
 "*S" { return token::KW_S; }
 "*T_UNIT" { return token::T_UNIT; }

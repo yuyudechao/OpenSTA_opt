@@ -41,12 +41,14 @@ void
 sta::SpefParse::error(const location_type &loc,
                      const std::string &msg)
 {
+  reader->requireSerial();
   reader->report()->fileError(1670, reader->filename(), loc.begin.line, "{}", msg);
 }
 %}
 
 %code requires {
 #include <string>
+#include "parasitics/SpefReaderPvt.hh"
 #include "StringUtil.hh"
 
 namespace sta {
@@ -78,6 +80,7 @@ class SpefTriple;
 %token <float> FLOAT
 %token <std::string> QSTRING INDEX IDENT NAME
 
+%token NET_FRAGMENT
 %token SPEF DESIGN DATE VENDOR PROGRAM DESIGN_FLOW
 %token PVERSION DIVIDER DELIMITER
 %token BUS_DELIMITER T_UNIT C_UNIT R_UNIT L_UNIT NAME_MAP
@@ -113,7 +116,7 @@ class SpefTriple;
 %type <sta::StringSeq *> qstrings
 %type <const sta::PortDirection *> direction
 
-%type <sta::SpefTriple *> par_value total_cap
+%type <sta::SpefTriple> par_value total_cap
 
 %type <sta::SpefRspfPi *> pi_model
 
@@ -132,6 +135,8 @@ file:
 	external_def
 	define_def
 	internal_def
+|	NET_FRAGMENT internal_def
+|	NET_FRAGMENT
 ;
 
 /****************************************************************/
@@ -290,8 +295,11 @@ name_map_entry:
 
 mapped_item:
 	IDENT
+	{ $$ = std::move($1); }
 |	NAME
+	{ $$ = std::move($1); }
 |	QSTRING
+	{ $$ = std::move($1); }
 ;
 
 /****************************************************************/
@@ -351,10 +359,12 @@ direction:
 
 port_name:
 	name_or_index
+	{ $$ = std::move($1); }
 ;
 
 inst_name:
 	name_or_index
+	{ $$ = std::move($1); }
 ;
 
 physical_port_def:
@@ -380,10 +390,12 @@ pport_name:
 
 pport:
 	name_or_index
+	{ $$ = std::move($1); }
 ;
 
 physical_inst:
 	name_or_index
+	{ $$ = std::move($1); }
 ;
 
 /****************************************************************/
@@ -406,25 +418,21 @@ coordinates:
 
 cap_load:
 	KW_L par_value
-	{ delete $2; }
+	{}
 ;
 
 par_value:
 	number
-	{ $$ = new sta::SpefTriple($1); }
+	{ $$ = sta::SpefTriple($1); }
 |	number ':' number ':' number
-	{ $$ = new sta::SpefTriple($1, $3, $5); }
+	{ $$ = sta::SpefTriple($1, $3, $5); }
 ;
 
 slews:
 	KW_S par_value par_value
-	{ delete $2;
-	  delete $3;
-	}
+	{}
 |	KW_S par_value par_value threshold threshold
-	{ delete $2;
-	  delete $3;
-	}
+	{}
 ;
 
 threshold:
@@ -438,7 +446,9 @@ driving_cell:
 
 cell_type:
 	IDENT
+	{ $$ = std::move($1); }
 |	INDEX
+	{ $$ = std::move($1); }
 ;
 
 /****************************************************************/
@@ -475,10 +485,15 @@ nets:
 /****************************************************************/
 
 d_net:
-	D_NET net total_cap
-	{ reader->dspfBegin($2, $3); }
+	D_NET detailed_net total_cap
+	{ reader->detailedOp(sta::SpefOp::begin); }
 	routing_conf conn_sec cap_sec res_sec induc_sec END
-	{ reader->dspfFinish(); }
+	{ reader->detailedOp(sta::SpefOp::end); }
+;
+
+detailed_net:
+	name_or_index
+	{ reader->detailedOp(sta::SpefOp::net, $1); }
 ;
 
 net:
@@ -513,7 +528,7 @@ conn_defs:
 
 conn_def:
 	KW_P external_connection direction conn_attrs
-|	KW_I internal_connection direction conn_attrs
+|	KW_I detailed_pin direction conn_attrs
 ;
 
 external_connection:
@@ -521,6 +536,11 @@ external_connection:
 	{ $$ = std::string(); }
 |	physical_inst ':' pport
 	{ $$ = std::string(); }
+;
+
+detailed_pin:
+	name_or_index
+	{ reader->detailedOp(sta::SpefOp::pin, $1); }
 ;
 
 internal_connection:
@@ -562,9 +582,9 @@ cap_elems:
 
 cap_elem:
 	cap_id parasitic_node par_value
-	{ reader->makeCapacitor($1, $2, $3); }
+	{ reader->detailedOp(sta::SpefOp::ground_cap, $2, {}, $1, $3.value(0)); }
 |	cap_id parasitic_node parasitic_node par_value
-	{ reader->makeCapacitor($1, $2, $3, $4); }
+	{ reader->detailedOp(sta::SpefOp::coupling_cap, $2, $3, $1, $4.value(0)); }
 ;
 
 cap_id:
@@ -573,6 +593,7 @@ cap_id:
 
 parasitic_node:
 	name_or_index
+	{ $$ = std::move($1); }
 ;
 
 /****************************************************************/
@@ -591,7 +612,7 @@ res_elems:
 
 res_elem:
 	res_id parasitic_node parasitic_node par_value
-	{ reader->makeResistor($1, $2, $3, $4); }
+	{ reader->detailedOp(sta::SpefOp::resistor, $2, $3, $1, $4.value(0)); }
 ;
 
 res_id:
@@ -614,7 +635,7 @@ induc_elems:
 
 induc_elem:
 	induc_id parasitic_node parasitic_node par_value
-	{ delete $4; }
+	{}
 ;
 
 induc_id:
@@ -654,7 +675,9 @@ driver_cell:
 
 pi_model:
 	C2_R1_C1 par_value par_value par_value
-	{ $$ = new sta::SpefRspfPi($2, $3, $4); }
+	{ $$ = new sta::SpefRspfPi(new sta::SpefTriple($2),
+	                            new sta::SpefTriple($3),
+	                            new sta::SpefTriple($4)); }
 ;
 
 /****************************************************************/
@@ -735,6 +758,7 @@ d_pnet:
 
 pnet_ref:
 	name_or_index
+	{ $$ = std::move($1); }
 ;
 
 pconn_sec:
@@ -771,8 +795,11 @@ internal_pdspf_node:
 
 name_or_index:
 	IDENT
+	{ $$ = std::move($1); }
 |	NAME
+	{ $$ = std::move($1); }
 |	INDEX
+	{ $$ = std::move($1); }
 ;
 
 /****************************************************************/

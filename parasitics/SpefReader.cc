@@ -24,6 +24,8 @@
 
 #include "SpefReader.hh"
 
+#include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -97,19 +99,33 @@ bool
 SpefReader::read()
 {
   bool success;
-  gzstream::igzstream stream(std::string(filename_).c_str());
-  if (stream.is_open()) {
+  std::string path(filename_);
+  gzstream::igzstream input(path.c_str());
+  if (input.is_open()) {
     Stats stats(debug_, report_);
-    SpefScanner scanner(&stream, filename_, this, report_);
-    scanner_ = &scanner;
-    SpefParse parser(&scanner, this);
-    // parser.set_debug_level(1);
-    //  yyparse returns 0 on success.
-    success = (parser.parse() == 0);
+    std::error_code error;
+    if (threadCount() > 1 && dispatch_queue_
+        && std::filesystem::is_regular_file(path, error))
+      success = readParallel(input);
+    else
+      success = parseStream(input, 1, false);
     stats.report("Read spef");
   }
   else
     throw FileNotReadable(filename_);
+  return success;
+}
+
+bool
+SpefReader::parseStream(std::istream &input,
+                        int line,
+                        bool fragment)
+{
+  SpefScanner scanner(&input, filename_, this, report_, line, fragment);
+  scanner_ = &scanner;
+  SpefParse parser(&scanner, this);
+  bool success = parser.parse() == 0;
+  scanner_ = nullptr;
   return success;
 }
 
@@ -162,11 +178,17 @@ SpefReader::findInstanceRelative(std::string_view name)
   // ("bus\[0\]") whose unescaped form is what the DEF reader stored.
   // dbNetwork::findInstance has a flat block_->findInst() fallback that
   // both cases need.
-  Instance *inst = sdc_network_->findInstanceRelative(instance_, name);
-  if (inst == nullptr)
-    inst = network_->findChild(instance_, name);
-  if (inst == nullptr && name.find('\\') != std::string_view::npos)
-    inst = network_->findChild(instance_, stripped(name));
+  auto &entry = instances_[std::hash<std::string_view>{}(name) % instances_.size()];
+  Instance *inst = entry.object;
+  if (name.empty() || entry.name != name) {
+    inst = sdc_network_->findInstanceRelative(instance_, name);
+    if (inst == nullptr)
+      inst = network_->findChild(instance_, name);
+    if (inst == nullptr && name.find('\\') != std::string_view::npos)
+      inst = network_->findChild(instance_, stripped(name));
+    entry.name = name;
+    entry.object = inst;
+  }
   debugPrint(debug_, "spef_lookup", 1, "findInstance '{}' -> {}", name,
              inst ? "found" : "miss");
   return inst;
@@ -175,17 +197,23 @@ SpefReader::findInstanceRelative(std::string_view name)
 Net *
 SpefReader::findNetRelative(std::string_view name)
 {
-  Net *net = network_->findNetRelative(instance_, name);
-  // Relax spef escaping requirement because some commercial tools
-  // don't follow the rules.
-  if (net == nullptr)
-    net = sdc_network_->findNetRelative(instance_, name);
-  // dbNetwork::findNet at top scope does a literal block_->findNet() which
-  // finds flat names with '/' that findNetRelative cannot.
-  if (net == nullptr)
-    net = network_->findNet(instance_, name);
-  if (net == nullptr && name.find('\\') != std::string_view::npos)
-    net = network_->findNet(instance_, stripped(name));
+  auto &entry = nets_[std::hash<std::string_view>{}(name) % nets_.size()];
+  Net *net = entry.object;
+  if (name.empty() || entry.name != name) {
+    net = network_->findNetRelative(instance_, name);
+    // Relax spef escaping requirement because some commercial tools
+    // don't follow the rules.
+    if (net == nullptr)
+      net = sdc_network_->findNetRelative(instance_, name);
+    // dbNetwork::findNet at top scope does a literal block_->findNet() which
+    // finds flat names with '/' that findNetRelative cannot.
+    if (net == nullptr)
+      net = network_->findNet(instance_, name);
+    if (net == nullptr && name.find('\\') != std::string_view::npos)
+      net = network_->findNet(instance_, stripped(name));
+    entry.name = name;
+    entry.object = net;
+  }
   debugPrint(debug_, "spef_lookup", 1, "findNet '{}' -> {}", name,
              net ? "found" : "miss");
   return net;
@@ -206,14 +234,17 @@ SpefReader::findPortPinRelative(std::string_view name)
 std::string
 SpefReader::translated(std::string_view spef_name)
 {
-  return spefToSta(spef_name, divider_, network_->pathDivider(),
-                   network_->pathEscape());
+  char path_divider = network_->pathDivider();
+  if (divider_ == path_divider && spef_name.find('\\') == std::string_view::npos)
+    return std::string(spef_name);
+  else
+    return spefToSta(spef_name, divider_, path_divider, network_->pathEscape());
 }
 
 int
 SpefReader::warnLine() const
 {
-  return scanner_->line();
+  return replay_line_ ? replay_line_ : scanner_->line();
 }
 
 
@@ -322,11 +353,11 @@ SpefReader::findPin(std::string_view name)
   if (!name.empty()) {
     size_t delim = name.rfind(delimiter_);
     if (delim != std::string::npos) {
-      std::string inst_name_mapped(name.substr(0, delim));
+      std::string_view inst_name_mapped = name.substr(0, delim);
       std::string_view inst_name = nameMapLookup(inst_name_mapped);
       if (!inst_name.empty()) {
         Instance *inst = findInstanceRelative(inst_name);
-        std::string port_name(name.substr(delim + 1, std::string::npos));
+        std::string_view port_name = name.substr(delim + 1);
         if (inst) {
           pin = network_->findPin(inst, port_name);
           if (pin == nullptr)
@@ -362,12 +393,11 @@ SpefReader::findNet(std::string_view name)
 
 void
 SpefReader::rspfBegin(Net *net,
-                      SpefTriple *total_cap)
+                      const SpefTriple &)
 {
   if (net)
     parasitics_->deleteParasitics(net);
   // Net total capacitance is ignored.
-  delete total_cap;
 }
 
 void
@@ -392,13 +422,12 @@ SpefReader::rspfDrvrBegin(Pin *drvr_pin,
 
 void
 SpefReader::rspfLoad(Pin *load_pin,
-                     SpefTriple *rc)
+                     const SpefTriple &rc)
 {
   if (parasitic_ && load_pin) {
-    float elmore = rc->value(triple_index_) * time_scale_;
+    float elmore = rc.value(triple_index_) * time_scale_;
     parasitics_->setElmore(parasitic_, load_pin, elmore);
   }
-  delete rc;
 }
 
 void
@@ -409,8 +438,7 @@ SpefReader::rspfDrvrFinish()
 
 // Net cap (total_cap) is ignored.
 void
-SpefReader::dspfBegin(Net *net,
-                      SpefTriple *total_cap)
+SpefReader::dspfBegin(Net *net)
 {
   if (net) {
     const Net *dspef_net = network_->isTopInstance(instance_) ? net : dspefNet(net);
@@ -427,7 +455,6 @@ SpefReader::dspfBegin(Net *net,
     parasitic_ = nullptr;
     net_ = nullptr;
   }
-  delete total_cap;
 }
 
 const Net *
@@ -466,8 +493,8 @@ SpefReader::findParasiticNode(std::string_view name,
   if (!name.empty() && parasitic_) {
     size_t delim = name.rfind(delimiter_);
     if (delim != std::string::npos) {
-      std::string name1_mapped(name.substr(0, delim));
-      std::string name2(name.substr(delim + 1, std::string::npos));
+      std::string_view name1_mapped = name.substr(0, delim);
+      std::string_view name2 = name.substr(delim + 1);
       std::string_view name1 = nameMapLookup(name1_mapped);
       if (!name1.empty()) {
         Instance *inst = findInstanceRelative(name1);
@@ -490,7 +517,7 @@ SpefReader::findParasiticNode(std::string_view name,
           if (net) {
             // <net>:<subnode_id>
             if (isDigits(name2)) {
-              uint32_t id = std::stoi(name2);
+              uint32_t id = std::stoi(std::string(name2));
               if (local_only && !network_->isConnected(net, net_))
                 warn(1653, "{}{}{} not connected to net {}.",
                      name1, delimiter_, name2, network_->pathName(net_));
@@ -527,25 +554,24 @@ SpefReader::findParasiticNode(std::string_view name,
 void
 SpefReader::makeCapacitor(uint32_t,
                           std::string_view node_name,
-                          SpefTriple *cap)
+                          float cap)
 {
   ParasiticNode *node = findParasiticNode(node_name, true);
   if (node) {
-    float cap1 = cap->value(triple_index_) * cap_scale_;
+    float cap1 = cap * cap_scale_;
     parasitics_->incrCap(node, cap1);
   }
-  delete cap;
 }
 
 void
 SpefReader::makeCapacitor(uint32_t id,
                           std::string_view node_name1,
                           std::string_view node_name2,
-                          SpefTriple *cap)
+                          float cap)
 {
   ParasiticNode *node1 = findParasiticNode(node_name1, false);
   ParasiticNode *node2 = findParasiticNode(node_name2, false);
-  float cap1 = cap->value(triple_index_) * cap_scale_;
+  float cap1 = cap * cap_scale_;
   if (parasitic_ && (node1 || node2) && cap1 > 0.0) {
     if (keep_coupling_caps_)
       parasitics_->makeCapacitor(parasitic_, id, cap1, node1, node2);
@@ -557,22 +583,20 @@ SpefReader::makeCapacitor(uint32_t id,
         parasitics_->incrCap(node2, scaled_cap);
     }
   }
-  delete cap;
 }
 
 void
 SpefReader::makeResistor(uint32_t id,
                          std::string_view node_name1,
                          std::string_view node_name2,
-                         SpefTriple *res)
+                         float res)
 {
   ParasiticNode *node1 = findParasiticNode(node_name1, true);
   ParasiticNode *node2 = findParasiticNode(node_name2, true);
   if (node1 && node2) {
-    float res1 = res->value(triple_index_) * res_scale_;
+    float res1 = res * res_scale_;
     parasitics_->makeResistor(parasitic_, id, res1, node1, node2);
   }
-  delete res;
 }
 
 ////////////////////////////////////////////////////////////////
@@ -625,17 +649,22 @@ SpefTriple::value(int index) const
 SpefScanner::SpefScanner(std::istream *stream,
                          std::string_view filename,
                          SpefReader *reader,
-                         Report *report) :
+                         Report *report,
+                         int line,
+                         bool fragment) :
   yyFlexLexer(stream),
   filename_(filename),
   reader_(reader),
-  report_(report)
+  report_(report),
+  fragment_(fragment)
 {
+  yylineno = line;
 }
 
 void
 SpefScanner::error(std::string_view msg)
 {
+  reader_->requireSerial();
   report_->fileError(1658, filename_, lineno(), "{}", msg);
 }
 

@@ -45,8 +45,7 @@ namespace gzstream {
 
 class gzstreambuf : public std::streambuf {
 private:
-    static const int bufferSize = 47+256;    // size of data buff
-    // totals 512 bytes under g++ for igzstream at the end.
+    static const int bufferSize = 16 * 1024 + 4; // Includes four putback bytes.
 
     gzFile           file;               // file handle for compressed file
     char             buffer[bufferSize]; // data buffer

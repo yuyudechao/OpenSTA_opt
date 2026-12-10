@@ -45,7 +45,9 @@ public:
   SpefScanner(std::istream *stream,
               std::string_view filename,
               SpefReader *reader,
-              Report *report);
+              Report *report,
+              int line,
+              bool fragment);
   virtual int lex(SpefParse::semantic_type *yylval,
                   SpefParse::location_type *yylloc);
   // YY_DECL defined in SpefLex.ll
@@ -62,6 +64,7 @@ private:
   SpefReader *reader_;
   Report *report_;
   std::string token_;
+  bool fragment_;
 };
 
 } // namespace sta

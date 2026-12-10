@@ -25,6 +25,7 @@
 #include "LibertyReader.hh"
 
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -32,6 +33,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <version>
 
 #include "ConcreteLibrary.hh"
 #include "ContainerHelpers.hh"
@@ -3336,7 +3338,7 @@ LibertyReader::makeFloatTable(const LibertyComplexAttr *values_attr,
     }
     // ---- OpenROAD fork: binary liberty support (end) ----
     else if (value->isString())
-      row = parseFloatList(value->stringValue(), scale, values_attr->line());
+      appendFloats(value->stringValue(), scale, values_attr->line(), row);
     else if (value->isFloat()) {
       auto [entry, valid] = value->floatValue();
       row.push_back(entry * scale);
@@ -3427,22 +3429,41 @@ LibertyReader::getAttrFloat(const LibertyComplexAttr *attr,
 // Parse string of comma separated floats.
 // Note that some brain damaged vendors (that used to "Think") are not
 // consistent about including the delimiters.
-FloatSeq
-LibertyReader::parseFloatList(const std::string &float_list,
-                              float scale,
-                              int line)
+void
+LibertyReader::appendFloats(const std::string &list,
+                            float scale,
+                            int line,
+                            FloatSeq &values)
 {
-  StringSeq tokens = parseTokens(float_list, " ,{}");
-  FloatSeq values;
-  values.reserve(tokens.size());
-  for (const std::string &token : tokens) {
-    auto [value, valid] = stringFloat(token);
-    if (!valid)
-      warn(1310, line, "{} is not a float.", token);
-    else
-      values.push_back(value * scale);
+  auto delimiter = [](char c) { return c == ' ' || c == ',' || c == '{' || c == '}'; };
+  const char *pos = list.data();
+  const char *end = pos + list.size();
+  while (pos < end) {
+    if (delimiter(*pos))
+      pos++;
+    else {
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+      float value;
+      auto [next, error] = std::from_chars(pos, end, value);
+      if (error == std::errc() && (next == end || delimiter(*next))) {
+        values.push_back(value * scale);
+        pos = next;
+      }
+      else
+#endif
+      {
+        const char *start = pos;
+        while (pos < end && !delimiter(*pos))
+          pos++;
+        std::string token(start, pos);
+        auto [entry, valid] = stringFloat(token);
+        if (valid)
+          values.push_back(entry * scale);
+        else
+          warn(1310, line, "{} is not a float.", token);
+      }
+    }
   }
-  return values;
 }
 
 FloatSeq
@@ -3460,7 +3481,7 @@ LibertyReader::readFloatSeq(const LibertyComplexAttr *attr,
     }
     // ---- OpenROAD fork: binary liberty support (end) ----
     else if (value->isString())
-      values = parseFloatList(value->stringValue(), scale, attr->line());
+      appendFloats(value->stringValue(), scale, attr->line(), values);
     else {
       auto [entry, valid] = value->floatValue();
       if (valid)
@@ -3477,10 +3498,8 @@ LibertyReader::readFloatSeq(const LibertyComplexAttr *attr,
         scaleFloats(values, scale, first);
       }
       // ---- OpenROAD fork: binary liberty support (end) ----
-      else if (value->isString()) {
-        FloatSeq parsed = parseFloatList(value->stringValue(), scale, attr->line());
-        values.insert(values.end(), parsed.begin(), parsed.end());
-      }
+      else if (value->isString())
+        appendFloats(value->stringValue(), scale, attr->line(), values);
       else {
         auto [entry, valid] = value->floatValue();
         if (valid)

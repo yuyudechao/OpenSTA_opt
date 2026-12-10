@@ -521,10 +521,6 @@ ConcreteParasiticNetwork::empty() const
 void
 ConcreteParasiticNetwork::deleteNodes()
 {
-  for (const auto& [id, node] : sub_nodes_)
-    delete node;
-  for (const auto& [pin, node] : pin_nodes_)
-    delete node;
   sub_nodes_.clear();
   pin_nodes_.clear();
 }
@@ -562,10 +558,11 @@ ParasiticNodeSeq
 ConcreteParasiticNetwork::nodes() const
 {
   ParasiticNodeSeq nodes;
-  for (const auto [pin, node] : pin_nodes_)
-    nodes.push_back(node);
+  nodes.reserve(pin_nodes_.size() + sub_nodes_.size());
+  for (const auto &[pin, node] : pin_nodes_)
+    nodes.push_back(const_cast<ConcreteParasiticNode *>(&node));
   for (const auto& [id, node] : sub_nodes_)
-    nodes.push_back(node);
+    nodes.push_back(const_cast<ConcreteParasiticNode *>(&node));
   return nodes;
 }
 
@@ -574,13 +571,13 @@ ConcreteParasiticNetwork::capacitance() const
 {
   float cap = 0.0;
   for (const auto& [id, node] : sub_nodes_) {
-    if (!node->isExternal())
-      cap += node->capacitance();
+    if (!node.isExternal())
+      cap += node.capacitance();
   }
 
-  for (const auto [pin, node] : pin_nodes_) {
-    if (!node->isExternal())
-      cap += node->capacitance();
+  for (const auto &[pin, node] : pin_nodes_) {
+    if (!node.isExternal())
+      cap += node.capacitance();
   }
 
   for (ParasiticCapacitor *capacitor : capacitors_) {
@@ -602,7 +599,7 @@ ConcreteParasiticNetwork::findParasiticNode(const Net *net,
   if (id_node == sub_nodes_.end()) 
     return nullptr;
   else
-    return id_node->second;
+    return const_cast<ConcreteParasiticNode *>(&id_node->second);
 }
 
 ConcreteParasiticNode *
@@ -612,7 +609,7 @@ ConcreteParasiticNetwork::findParasiticNode(const Pin *pin) const
   if (pin_node == pin_nodes_.end())
     return nullptr;
   else
-    return pin_node->second;
+    return const_cast<ConcreteParasiticNode *>(&pin_node->second);
 }
 
 ConcreteParasiticNode *
@@ -620,28 +617,23 @@ ConcreteParasiticNetwork::ensureParasiticNode(const Net *net,
                                               uint32_t id,
                                               const Network *network)
 {
-  ConcreteParasiticNode *node;
-  NetIdPair net_id(net, id);
-  auto id_node = sub_nodes_.find(net_id);
-  if (id_node == sub_nodes_.end()) {
-    const Net *net1 = network->highestNetAbove(net);
-    node = new ConcreteParasiticNode(net, id, network->highestNetAbove(net1) != net_);
-    sub_nodes_[net_id] = node;
+  NetIdPair key(net, id);
+  auto iter = sub_nodes_.lower_bound(key);
+  if (iter == sub_nodes_.end() || sub_nodes_.key_comp()(key, iter->first)) {
+    bool external = network->highestNetAbove(net) != net_;
+    iter = sub_nodes_.try_emplace(iter, key, net, id, external);
     if (net == net_)
       max_node_id_ = std::max(max_node_id_, id);
   }
-  else
-    node = id_node->second;
-  return node;
+  return &iter->second;
 }
 
 ConcreteParasiticNode *
 ConcreteParasiticNetwork::ensureParasiticNode(const Pin *pin,
                                               const Network *network)
 {
-  ConcreteParasiticNode *node;
-  auto pin_node = pin_nodes_.find(pin);
-  if (pin_node == pin_nodes_.end()) {
+  auto pin_node = pin_nodes_.lower_bound(pin);
+  if (pin_node == pin_nodes_.end() || pin_nodes_.key_comp()(pin, pin_node->first)) {
     const Net *net = network->net(pin);
     // Pins on the top level instance may not have nets.
     // Use the net connected to the pin's terminal.
@@ -652,12 +644,9 @@ ConcreteParasiticNetwork::ensureParasiticNode(const Pin *pin,
     }
     else if (net)
       net = network->highestNetAbove(net);
-    node = new ConcreteParasiticNode(pin, net != net_);
-    pin_nodes_[pin] = node;
+    pin_node = pin_nodes_.try_emplace(pin_node, pin, pin, net != net_);
   }
-  else
-    node = pin_node->second;
-  return node;
+  return &pin_node->second;
 }
 
 PinSet
@@ -719,7 +708,7 @@ ConcreteParasiticNetwork::disconnectPin(const Pin *pin,
 {
   auto pin_node = pin_nodes_.find(pin);
   if (pin_node != pin_nodes_.end()) {
-    ConcreteParasiticNode *node = pin_node->second;
+    ConcreteParasiticNode *node = &pin_node->second;
     // Make a subnode to replace the pin node.
     ConcreteParasiticNode *subnode = ensureParasiticNode(net,max_node_id_+1,
                                                          network);
@@ -736,7 +725,6 @@ ConcreteParasiticNetwork::disconnectPin(const Pin *pin,
     }
 
     pin_nodes_.erase(pin_node);
-    delete node;
   }
 }
 
@@ -753,9 +741,7 @@ NetIdPairLess::operator()(const NetIdPair &net_id1,
 {
   const auto& [net1, id1] = net_id1;
   const auto& [net2, id2] = net_id2;
-  return net_less_(net1, net2)
-    || (net1 == net2
-        && id1 < id2);
+  return net1 == net2 ? id1 < id2 : net_less_(net1, net2);
 }
 
 ////////////////////////////////////////////////////////////////
@@ -971,13 +957,11 @@ ConcreteParasitics::ensureParasitics(const Pin *drvr_pin)
 void
 ConcreteParasitics::ensureReducedParasitics(const Net *net)
 {
-  NetConnectedPinIterator *pin_iter = network_->connectedPinIterator(net);
-  while (pin_iter->hasNext()) {
-    const Pin *pin = pin_iter->next();
-    if (network_->isDriver(pin))
+  PinSet *drivers = network_->drivers(net);
+  if (drivers) {
+    for (const Pin *pin : *drivers)
       drvr_parasitic_map_.try_emplace(pin);
   }
-  delete pin_iter;
 }
 
 Parasitic *

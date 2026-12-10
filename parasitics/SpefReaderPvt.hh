@@ -24,6 +24,8 @@
 
 #pragma once
 
+#include <array>
+#include <istream>
 #include <map>
 #include <string>
 #include <string_view>
@@ -43,7 +45,17 @@ class SpefTriple;
 class Scene;
 class SpefScanner;
 
+struct SpefChunk;
+enum class SpefOp { net, begin, pin, ground_cap, coupling_cap, resistor, end };
+
 using SpefNameMap = std::map<int, std::string>;
+
+template <class T>
+struct SpefLookup
+{
+  std::string name;
+  T *object{nullptr};
+};
 
 class SpefReader : public StaState
 {
@@ -61,6 +73,12 @@ public:
              StaState *sta);
   ~SpefReader() override = default;
   bool read();
+  void requireSerial() const;
+  void detailedOp(SpefOp op,
+                  std::string_view first = {},
+                  std::string_view second = {},
+                  uint32_t id = 0,
+                  float value = 0.0F);
   char divider() const { return divider_; }
   void setDivider(char divider);
   char delimiter() const { return delimiter_; }
@@ -85,27 +103,26 @@ public:
   Pin *findPin(std::string_view name);
   Net *findNet(std::string_view name);
   void rspfBegin(Net *net,
-                 SpefTriple *total_cap);
+                 const SpefTriple &total_cap);
   void rspfFinish();
   void rspfDrvrBegin(Pin *drvr_pin,
                      SpefRspfPi *pi);
   void rspfLoad(Pin *load_pin,
-                SpefTriple *rc);
+                const SpefTriple &rc);
   void rspfDrvrFinish();
-  void dspfBegin(Net *net,
-                 SpefTriple *total_cap);
+  void dspfBegin(Net *net);
   void dspfFinish();
   void makeCapacitor(uint32_t id,
                      std::string_view node_name,
-                     SpefTriple *cap);
+                     float cap);
   void makeCapacitor(uint32_t id,
                      std::string_view node_name1,
                      std::string_view node_name2,
-                     SpefTriple *cap);
+                     float cap);
   void makeResistor(uint32_t id,
                     std::string_view node_name1,
                     std::string_view node_name2,
-                    SpefTriple *res);
+                    float res);
   const PortDirection *portDirection(std::string_view spef_dir);
   int warnLine() const;
   template <typename... Args>
@@ -113,11 +130,27 @@ public:
             std::string_view fmt,
             Args &&...args)
   {
+    requireSerial();
     report_->fileWarn(id, filename_, warnLine(), fmt,
                      std::forward<Args>(args)...);
   }
 
 private:
+  SpefReader(const SpefReader &reader,
+             SpefChunk &chunk);
+  bool parseStream(std::istream &input,
+                   int line,
+                   bool fragment);
+  bool readParallel(std::istream &input);
+  void parseChunk(SpefChunk &chunk) const;
+  void replay(const SpefChunk &chunk);
+  void applyOp(SpefOp op,
+               std::string_view first,
+               std::string_view second,
+               uint32_t id,
+               float value);
+  SpefChunk *chunk_{nullptr};
+  int replay_line_{0};
   Pin *findPinRelative(std::string_view name);
   Pin *findPortPinRelative(std::string_view name);
   Net *findNetRelative(std::string_view name);
@@ -149,6 +182,9 @@ private:
   float cap_scale_{1.0};
   float res_scale_{1.0};
   float induct_scale_{1.0};
+  // Prefixes recur across the connection, capacitance and resistance sections.
+  std::array<SpefLookup<Instance>, 256> instances_;
+  std::array<SpefLookup<Net>, 256> nets_;
   SpefNameMap name_map_;
   StringSeq design_flow_;
   Parasitics *parasitics_{nullptr};
@@ -158,7 +194,7 @@ private:
 class SpefTriple
 {
 public:
-  explicit SpefTriple(float value);
+  explicit SpefTriple(float value = 0.0F);
   SpefTriple(float value1,
              float value2,
              float value3);
@@ -166,7 +202,7 @@ public:
   bool isTriple() const { return is_triple_; }
 
 private:
-  float values_[3];
+  float values_[3]{};
   bool is_triple_;
 };
 

@@ -446,9 +446,10 @@ protected:
                    bool &exists);
   const EarlyLateAll *getAttrEarlyLate(const LibertySimpleAttr *attr);
 
-  FloatSeq parseFloatList(const std::string &float_list,
-                          float scale,
-                          int line);
+  void appendFloats(const std::string &list,
+                    float scale,
+                    int line,
+                    FloatSeq &values);
   TableAxisPtr makeAxis(int index,
                         const LibertyGroup *group);
   FloatSeq readFloatSeq(const LibertyComplexAttr *attr,

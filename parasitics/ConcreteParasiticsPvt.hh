@@ -51,9 +51,10 @@ private:
 
 using ConcreteElmoreLoadMap = std::map<const Pin*, float>;
 using ConcretePoleResidueMap = std::map<const Pin*, ConcretePoleResidue>;
-using ConcreteParasiticSubNodeMap = std::map<NetIdPair,ConcreteParasiticNode*,
+using ConcreteParasiticSubNodeMap = std::map<NetIdPair, ConcreteParasiticNode,
                                                NetIdPairLess>;
-using ConcreteParasiticPinNodeMap = std::map<const Pin*,ConcreteParasiticNode*,PinIdLess>;
+using ConcreteParasiticPinNodeMap =
+    std::map<const Pin*, ConcreteParasiticNode, PinIdLess>;
 using ParasiticNodeSet = std::set<ParasiticNode*>;
 using ParasiticResistorSet = std::set<ParasiticResistor*>;
 using ParasiticResistorSeq = std::vector<ParasiticResistor*>;
@@ -209,6 +210,37 @@ private:
   ConcretePoleResidueMap load_pole_residue_;
 };
 
+class ConcreteParasiticNode : public ParasiticNode
+{
+public:
+  ConcreteParasiticNode(const Net *net,
+                        uint32_t id,
+                        bool is_external);
+  ConcreteParasiticNode(const Pin *pin,
+                        bool is_external);
+  float capacitance() const { return cap_; }
+  std::string name(const Network *network) const;
+  const Net *net(const Network *network) const;
+  unsigned id() const { return id_; }
+  bool isExternal() const { return is_external_; }
+  const Pin *pin() const;
+  void incrCapacitance(float cap);
+
+protected:
+  ConcreteParasiticNode();
+
+  union {
+    const Net *net_;
+    const Pin *pin_;
+  } net_pin_;
+  bool is_net_:1;
+  bool is_external_:1;
+  unsigned id_:30;
+  float cap_;
+
+  friend class ConcreteParasiticNetwork;
+};
+
 class ConcreteParasiticNetwork : public ParasiticNetwork,
                                  public ConcreteParasitic
 {
@@ -262,37 +294,6 @@ private:
   ParasiticCapacitorSeq capacitors_;
   unsigned max_node_id_:31{0};
   bool includes_pin_caps_:1{false};
-};
-
-class ConcreteParasiticNode : public ParasiticNode
-{
-public:
-  ConcreteParasiticNode(const Net *net,
-                        uint32_t id,
-                        bool is_external);
-  ConcreteParasiticNode(const Pin *pin,
-                        bool is_external);
-  float capacitance() const { return cap_; }
-  std::string name(const Network *network) const;
-  const Net *net(const Network *network) const;
-  unsigned id() const { return id_; }
-  bool isExternal() const { return is_external_; }
-  const Pin *pin() const;
-  void incrCapacitance(float cap);
-
-protected:
-  ConcreteParasiticNode();
-
-  union {
-    const Net *net_;
-    const Pin *pin_;
-  } net_pin_;
-  bool is_net_:1;
-  bool is_external_:1;
-  unsigned id_:30;
-  float cap_;
-
-  friend class ConcreteParasiticNetwork;
 };
 
 class ConcreteParasiticDevice

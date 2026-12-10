@@ -141,6 +141,7 @@ set(STA_SOURCE
   parasitics/ReportParasiticAnnotation.cc
   parasitics/SpefNamespace.cc
   parasitics/SpefReader.cc
+  parasitics/SpefReaderParallel.cc
   parasitics/SpefReaderPvt.hh
 
   power/Power.cc
