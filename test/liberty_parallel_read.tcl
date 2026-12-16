@@ -18,6 +18,11 @@ for {set i 0} {$i < 100} {incr i} {
 foreach variant {gzip warning comment interleaved variable empty malformed} {
   set extra ""
   switch $variant {
+    gzip {
+      # Force a scanner refill inside a string, then read a short quoted name.
+      set long_name "long_[string repeat q 32768]_end"
+      set extra "cell (\"$long_name\") { area : 0.2; }\n  cell (\"short\") {}"
+    }
     warning { set extra "cell () {}" }
     comment { set extra "/*\ncell (fake) {}\n*/" }
     interleaved { set extra "default_max_transition : 2.25;" }
@@ -44,6 +49,13 @@ foreach variant {gzip warning comment interleaved variable empty malformed} {
     if {$code != ($variant eq "malformed")} { error "unexpected result $msg" }
     set result [list $code $msg [read_bytes $log]]
     if {!$code} {
+      if {$variant eq "gzip"} {
+        foreach cell_name [list $long_name short] {
+          if {[llength [get_lib_cells $name/$cell_name]] != 1} {
+            error "lost quoted cell name"
+          }
+        }
+      }
       sta::write_liberty_cmd [lindex [get_libs $name] 0] $dump
       lappend result [read_bytes $dump]
     }

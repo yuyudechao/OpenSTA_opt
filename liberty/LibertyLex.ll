@@ -129,8 +129,27 @@ EOL \r?\n
 <comment>"*"+"/" BEGIN(INITIAL);
 
 \"	{
-	token_.clear();
-	BEGIN(qstring);
+        // OpenROAD fork: scan ordinary quoted table rows in one pass.
+        // Flex saves the byte after yytext and terminates its buffer with
+        // NUL. Leave escapes, line breaks and refills to the qstring rules.
+        char *start = yy_c_buf_p;
+        *start = yy_hold_char;
+        size_t length = strcspn(start, "\"\\\r\n");
+        if (start[length] == '"') {
+          yylval->emplace<std::string>(start, length);
+          loc->columns(length);
+          loc->step();
+          loc->columns(1);
+          yy_c_buf_p += length + 1;
+          yy_hold_char = *yy_c_buf_p;
+          *yy_c_buf_p = '\0';
+          return token::STRING;
+        }
+        else {
+          *start = '\0';
+          token_.clear();
+          BEGIN(qstring);
+        }
 	}
 
 <qstring>\" {
