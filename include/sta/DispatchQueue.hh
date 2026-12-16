@@ -84,6 +84,31 @@ public:
   DispatchQueue& operator=(DispatchQueue&& rhs) = delete;
 
 private:
+  // OpenROAD fork: publish a whole BFS level with one queue lock.
+  friend class BfsIterator;
+  template <typename Operation>
+  void dispatchGroup(size_t count,
+                     Operation operation)
+  {
+    try {
+      std::lock_guard lock(lock_);
+      for (size_t i = 0; i < count; i++) {
+        q_.emplace([operation, i](int) { operation(i); });
+        pending_task_count_latch_.countUp();
+      }
+    }
+    catch (...) {
+      cv_.notify_all();
+      finishTasks();
+      throw;
+    }
+    if (count + 1 >= threads_.size())
+      cv_.notify_all();
+    else
+      for (size_t i = 0; i < count; i++)
+        cv_.notify_one();
+  }
+
   void dispatch_thread_handler(size_t i);
   void terminateThreads();
 

@@ -28,12 +28,14 @@
 
 namespace sta {
 
+class DispatchQueue;
 class Network;
 class LibertyLibrary;
 
 LibertyLibrary *
 readLibertyFile(std::string_view filename,
                 bool infer_latches,
-                Network *network);
+                Network *network,
+                DispatchQueue *queue = nullptr);
 
 } // namespace sta

@@ -5,6 +5,10 @@ See [API changes](ApiChanges.md) for changes to the STA API.
 
 ## 2026/12/16
 
+`read_liberty` now handles complex attributes with empty argument lists
+without crashing. An empty `define ()` issues warning 24 for the missing
+arguments.
+
 A top-level SPEF can name a net inside a child instance. OpenSTA now stores
 its detailed parasitics on the highest connected net, the same net used
 during delay calculation. Previously, timing could omit the wire capacitance

@@ -1623,23 +1623,29 @@ findValueIndex(float value,
                const FloatSeq *values)
 {
   size_t size = values->size();
-  if (size <= 1 || value <= (*values)[0])
-    return 0;
-  else if (value >= (*values)[size - 1])
-    // Return max_index-1 for value too large so interpolation pts are index,index+1.
-    return size - 2;
-  else {
-    size_t lower = 0;
-    size_t upper = size - 1;
-    while (upper - lower > 1) {
-      size_t mid = (upper + lower) >> 1;
-      if (value >= (*values)[mid])
-        lower = mid;
-      else
-        upper = mid;
+  size_t lower = 0;
+  if (size > 1 && !(value <= (*values)[0])) {
+    if (value >= (*values)[size - 1])
+      lower = size - 2;
+    else if (size == 7) {
+      // OpenROAD fork: unroll the same bisection for common seven-point
+      // timing tables, including equality at interior breakpoints.
+      size_t base = value >= (*values)[3] ? 3 : 0;
+      lower = value >= (*values)[base + 1]
+        ? base + 1 + (value >= (*values)[base + 2]) : base;
     }
-    return lower;
+    else {
+      size_t upper = size - 1;
+      while (upper - lower > 1) {
+        size_t mid = (upper + lower) >> 1;
+        if (value >= (*values)[mid])
+          lower = mid;
+        else
+          upper = mid;
+      }
+    }
   }
+  return lower;
 }
 
 void

@@ -177,6 +177,7 @@ Graph::makeInstanceVertices(const InstanceSeq &instances)
   std::vector<std::vector<GraphBuildPin>> batches(count);
   visitBuildBatches(count, [&](size_t i) {
     size_t end = std::min((i + 1) * chunk_size, instances.size());
+    batches[i].reserve(4 * (end - i * chunk_size));
     for (size_t j = i * chunk_size; j < end; j++) {
       InstancePinIterator *pins = network_->pinIterator(instances[j]);
       while (pins->hasNext()) {
@@ -360,6 +361,7 @@ Graph::makeCellEdges(const InstanceSeq &instances)
   visitBuildBatches(count, [&](size_t i) {
     size_t begin = i * chunk_size + 1;
     size_t end = std::min(begin + chunk_size, instances.size());
+    batches[i].reserve(2 * (end - begin));
     auto record = [&](Vertex *from, Vertex *to, TimingArcSet *arcs, bool bidirect) {
       batches[i].push_back({from, to, arcs, bidirect});
     };
@@ -411,6 +413,7 @@ Graph::makeSingleDriverWireEdges()
     PinSeq loads, drvrs;
     size_t begin = 1 + i * chunk_size;
     size_t end = std::min(count + 1, begin + chunk_size);
+    wires[i].reserve(end - begin);
     for (size_t id = begin;
          id < end && single_driver.load(std::memory_order_relaxed); id++) {
       Vertex *from = vertex(id);

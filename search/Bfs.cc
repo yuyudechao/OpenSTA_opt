@@ -222,7 +222,7 @@ BfsIterator::enqueue(Vertex *vertex,
   if (!vertex->bfsInQueue(bfs_index_)) {
     if (visitor && visitor->bfs_ == this) {
       if (vertex->trySetBfsInQueue(bfs_index_))
-        visitor->pending_vertices_.push_back(vertex);
+        visitor->pending_vertices_.emplace_back(vertex, vertex->level());
     }
     else {
       LockGuard lock(queue_lock_);
@@ -373,17 +373,30 @@ BfsIterator::visitLevelChunked(VertexSeq &level_vertices,
       }
     }
   };
-  for (size_t task = 1; task < task_count; task++) {
-    dispatch_queue_->dispatch([&visit_chunks, worker = visitors[task]](size_t) {
-      visit_chunks(worker);
-    });
-  }
+  auto run = [&](size_t task) { visit_chunks(visitors[task + 1]); };
+  dispatch_queue_->dispatchGroup(task_count - 1, run);
   visit_chunks(visitors[0]);
   dispatch_queue_->finishTasks();
+
+  // Workers read levels while marking each vertex. Merge without fetching
+  // the vertices again on the caller or testing direction for each entry.
+  Level low = Graph::vertex_level_max;
+  Level high = -1;
   for (VertexVisitor *visitor : visitors) {
-    for (Vertex *vertex : visitor->pending_vertices_)
-      enqueueMarked(vertex);
+    for (auto [vertex, target] : visitor->pending_vertices_) {
+      queue_[target].push_back(vertex);
+      low = std::min(low, target);
+      high = std::max(high, target);
+    }
     visitor->pending_vertices_.clear();
+  }
+  if (low <= high) {
+    if (levelLess(high, low))
+      std::swap(low, high);
+    if (levelLess(last_level_, high))
+      last_level_ = high;
+    if (levelLess(low, first_level_))
+      first_level_ = low;
   }
 }
 // ---- OpenROAD fork: BFS chunked dispatch (end) ----

@@ -130,6 +130,8 @@ protected:
                              const Tag *tag2);
 
 private:
+  friend class Search;
+
   Scene *scene_;
   const ClkInfo *clk_info_;
   InputDelay *input_delay_;

@@ -26,6 +26,7 @@
 
 #include <array>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <unordered_set>
 
@@ -51,6 +52,7 @@ class SearchPred;
 class SearchThru;
 class SearchAdj;
 class ClkInfoLess;
+struct ClkInfoShard;
 class PathEndVisitor;
 class ArrivalVisitor;
 class RequiredVisitor;
@@ -629,18 +631,13 @@ protected:
   // Indexed by path_ap->index().
   WorstSlacks *worst_slacks_{nullptr};
 
-  // Use pointer to clk_info set so Tag.hh does not need to be included.
-  ClkInfoSet *clk_info_set_;
-  std::mutex clk_info_lock_;
-  // A clock info that refers to a filter was made since the last
-  // deleteFilterClkInfos, which otherwise has nothing to look for.
-  bool made_filter_clk_info_{false};
+  // OpenROAD fork: rise and fall tags share a shard with their clock.
+  ClkInfoShard &clkInfoShard(const ClkInfo *clk_info);
+  std::array<std::unique_ptr<ClkInfoShard>, 64> clk_info_shards_;
 
   // Entries in tags_ may be missing where previous filter tags were deleted.
   TagIndex tag_capacity_{128};
   std::atomic<Tag **> tags_;
-  // Use pointer to tag set so Tag.hh does not need to be included.
-  TagSet *tag_set_;
   // OpenROAD fork: recent canonical tags with no exception state or CRPR path.
   std::array<std::atomic<Tag *>, 64> simple_tags_{};
   std::vector<Tag **> tags_prev_;

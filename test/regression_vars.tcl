@@ -188,6 +188,7 @@ record_public_tests {
   liberty_latch3
   liberty_write_escaped_names
   liberty_malformed_ports
+  liberty_parallel_read
   liberty_retain
   make_concrete_parasitics_leak
   max_power_area
@@ -226,6 +227,7 @@ record_public_tests {
   sdc_net_delete
   sdc_pin_delete
   sdc_write_rise_fall_min_max
+  search_parallel_clocks
   set_max_time_borrow_pg_pin
   set_path_margin1
   set_path_margin2

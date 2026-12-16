@@ -70,7 +70,8 @@ public:
   LibertyReader(std::string_view filename,
                 bool infer_latches,
                 Network *network);
-  LibertyLibrary *readLibertyFile(std::string_view filename);
+  LibertyLibrary *readLibertyFile(std::string_view filename,
+                                  DispatchQueue *queue = nullptr);
   LibertyLibrary *library() { return library_; }
   const LibertyLibrary *library() const { return library_; }
 
@@ -89,6 +90,9 @@ public:
 
   void endCell(const LibertyGroup *group,
                LibertyGroup *library_group);
+  // OpenROAD fork: read syntax trees owned by the parallel parser.
+  void readCellGroup(const LibertyGroup *cell_group);
+  static void prepareTableValues(LibertyAttrValueSeq &values);
   void endScaledCell(const LibertyGroup *group,
                      LibertyGroup *library_group);
   void checkScaledCell(LibertyCell *scaled_cell,

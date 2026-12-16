@@ -24,6 +24,9 @@
 
 #pragma once
 
+#include <utility>
+#include <vector>
+
 #include "GraphClass.hh"
 #include "NetworkClass.hh"
 
@@ -43,7 +46,7 @@ public:
 private:
   // Parallel visitors collect their discoveries until the level barrier.
   BfsIterator *bfs_{nullptr};
-  VertexSeq pending_vertices_;
+  std::vector<std::pair<Vertex *, Level>> pending_vertices_;
   friend class BfsIterator;
 };
 

@@ -222,6 +222,21 @@ SearchAdj::searchThru(Edge *edge) const
 
 ////////////////////////////////////////////////////////////////
 
+// OpenROAD fork: each shard owns its clock records, including filter records.
+struct alignas(64) ClkInfoShard
+{
+  explicit ClkInfoShard(const StaState *sta) :
+    infos(ClkInfoLess(sta)),
+    tags(2, TagHash(sta), TagEqual(sta))
+  {
+  }
+
+  std::mutex lock;
+  ClkInfoSet infos;
+  TagSet tags;
+  bool made_filter{false};
+};
+
 Search::Search(StaState *sta) :
   StaState(sta),
 
@@ -236,12 +251,8 @@ Search::Search(StaState *sta) :
   required_iter_(new BfsBkwdIterator(BfsIndex::required, search_adj_, this)),
 
   invalid_tns_(graph_),
-  clk_info_set_(new ClkInfoSet(ClkInfoLess(this))),
 
   tags_(new Tag *[tag_capacity_]),
-  tag_set_(new TagSet(tag_capacity_,
-                      TagHash(this),
-                      TagEqual(this))),
   tag_group_capacity_(tag_capacity_),
   tag_groups_(new TagGroup *[tag_group_capacity_]),
   pending_arrivals_(graph_),
@@ -254,6 +265,8 @@ Search::Search(StaState *sta) :
   gated_clk_(new GatedClk(this)),
   check_crpr_(new CheckCrpr(this))
 {
+  for (auto &shard : clk_info_shards_)
+    shard = std::make_unique<ClkInfoShard>(this);
   for (TagGroupShard &shard : tag_group_shards_)
     shard.tag_groups = new TagGroupSet(tag_group_capacity_ / tag_group_shard_count_);
   initVars();
@@ -273,8 +286,6 @@ Search::~Search()
   deletePathGroups();
   deletePaths();
   deleteTags();
-  delete tag_set_;
-  delete clk_info_set_;
   delete[] tags_;
   delete[] tag_groups_;
   for (TagGroupShard &shard : tag_group_shards_)
@@ -359,14 +370,15 @@ Search::deleteTags()
   tag_group_free_indices_.clear();
   filter_tag_groups_.clear();
   filter_tags_.clear();
-  made_filter_clk_info_ = false;
 
   tag_next_ = 0;
   for (auto &entry : simple_tags_)
     entry.store(nullptr, std::memory_order_relaxed);
-  deleteContents(tag_set_);
-
-  deleteContents(clk_info_set_);
+  for (auto &shard : clk_info_shards_) {
+    deleteContents(shard->tags);
+    deleteContents(shard->infos);
+    shard->made_filter = false;
+  }
   deleteTagsPrev();
 }
 
@@ -608,7 +620,7 @@ Search::deleteFilterTags()
     Tag *tag = tags_[i];
     if (tag && (tag->isFilter() || tag->clkInfo()->crprPathRefsFilter())) {
       tags_[i] = nullptr;
-      tag_set_->erase(tag);
+      clkInfoShard(tag->clkInfo()).tags.erase(tag);
       delete tag;
     }
   }
@@ -620,18 +632,21 @@ Search::deleteFilterClkInfos()
 {
   // Erased by iterator: a filter clock info's crpr path has a filter tag,
   // deleted by now, that comparing it would read.
-  if (!made_filter_clk_info_)
-    return;
-  for (auto itr = clk_info_set_->cbegin(); itr != clk_info_set_->cend();) {
-    const ClkInfo *clk_info = *itr;
-    if (clk_info->crprPathRefsFilter()) {
-      itr = clk_info_set_->erase(itr);
-      delete clk_info;
+  for (auto &shard : clk_info_shards_) {
+    if (shard->made_filter) {
+      ClkInfoSet &infos = shard->infos;
+      for (auto itr = infos.cbegin(); itr != infos.cend();) {
+        const ClkInfo *clk_info = *itr;
+        if (clk_info->crprPathRefsFilter()) {
+          itr = infos.erase(itr);
+          delete clk_info;
+        }
+        else
+          itr++;
+      }
+      shard->made_filter = false;
     }
-    else
-      itr++;
   }
-  made_filter_clk_info_ = false;
 }
 
 void
@@ -3208,7 +3223,10 @@ Search::tag(TagIndex index) const
 TagIndex
 Search::tagCount() const
 {
-  return tag_set_->size();
+  TagIndex count = 0;
+  for (const auto &shard : clk_info_shards_)
+    count += shard->tags.size();
+  return count;
 }
 
 Tag *
@@ -3235,44 +3253,47 @@ Search::findTag(Scene *scene,
       tag = recent;
   }
   if (!tag) {
-    LockGuard lock(tag_lock_);
-    tag = findKey(*tag_set_, &probe);
+    ClkInfoShard &shard = clkInfoShard(clk_info);
+    LockGuard lock(shard.lock);
+    tag = findKey(shard.tags, &probe);
     if (tag == nullptr) {
-      // Make rise/fall versions of the tag to avoid tag_set lookups when the
-      // only change is the rise/fall edge.
+      // Allocate outside the index lock. A rise/fall pair must be visible
+      // together because mutateTag can switch transitions without a lookup.
+      std::array<std::unique_ptr<Tag>, RiseFall::index_count> pair;
       for (const RiseFall *rf1 : RiseFall::range()) {
         ExceptionStateSet *new_states =
             !own_states && states ? new ExceptionStateSet(*states) : states;
-        TagIndex tag_index = tag_next_++;
-        Tag *tag1 = new Tag(scene, tag_index, rf1, min_max, clk_info, is_clk,
-                            input_delay, is_segment_start, new_states, true);
+        pair[rf1->index()] = std::make_unique<Tag>(
+            scene, 0, rf1, min_max, clk_info, is_clk, input_delay, is_segment_start,
+            new_states, true);
         own_states = false;
-        // Make sure tag can be indexed in tags_ before it is visible to
-        // other threads via tag_set_.
-        tags_[tagsTableRfIndex(tag_index, rf1)] = tag1;
-        if (tag1->isFilter() || clk_info->crprPathRefsFilter())
-          filter_tags_.push_back(tagsTableRfIndex(tag_index, rf1));
-        tag_set_->insert(tag1);
+      }
+      {
+        LockGuard index_lock(tag_lock_);
+        for (auto &item : pair) {
+          TagIndex index = tag_next_++;
+          item->index_ = index;
+          tags_[index] = item.get();
+          if (item->isFilter() || clk_info->crprPathRefsFilter())
+            filter_tags_.push_back(index);
+          if (tag_next_ == tag_index_max)
+            report_->critical(1511, "max tag index exceeded");
+        }
+        if (tag_next_ == tag_capacity_) {
+          TagIndex capacity = tag_capacity_ * 2;
+          Tag **tags = new Tag *[capacity];
+          std::copy_n(tags_.load(), tag_capacity_, tags);
+          tags_prev_.push_back(tags_);
+          tags_ = tags;
+          tag_capacity_ = capacity;
+        }
+      }
+      tag = pair[rf->index()].get();
+      for (auto &item : pair) {
+        Tag *tag1 = item.release();
+        shard.tags.insert(tag1);
         if (tag_cache)
           tag_cache->insert(tag1);
-        if (rf1 == rf)
-          tag = tag1;
-
-        if (tag_next_ == tag_index_max)
-          report_->critical(1511, "max tag index exceeded");
-      }
-
-      // If tags_ needs to grow make the new array and copy the
-      // contents into it before updating tags_ so that other threads
-      // can use Search::tag(TagIndex) without returning gubbish.
-      if (tag_next_ == tag_capacity_) {
-        TagIndex tag_capacity = tag_capacity_ * 2;
-        Tag **tags = new Tag *[tag_capacity];
-        std::copy_n(tags_.load(), tag_capacity_, tags);
-        tags_prev_.push_back(tags_);
-        tags_ = tags;
-        tag_capacity_ = tag_capacity;
-        tag_set_->reserve(tag_capacity);
       }
     }
     if (simple && !tag->states() && !tag->clkInfo()->crprPathRefsFilter())
@@ -3286,18 +3307,22 @@ Search::findTag(Scene *scene,
 void
 Search::reportTags() const
 {
+  // Reconstruct the unpartitioned table for the diagnostic bucket report.
+  TagSet all_tags(tag_capacity_, TagHash(this), TagEqual(this));
   for (TagIndex i = 0; i < tag_next_; i++) {
     Tag *tag = tags_[i];
-    if (tag)
+    if (tag) {
       report_->report("{}", tag->to_string(this));
+      all_tags.insert(tag);
+    }
   }
   size_t long_hash = 0;
-  for (size_t i = 0; i < tag_set_->bucket_count(); i++) {
-    if (tag_set_->bucket_size(i) > long_hash)
+  for (size_t i = 0; i < all_tags.bucket_count(); i++) {
+    if (all_tags.bucket_size(i) > long_hash)
       long_hash = i;
   }
   report_->report("Longest hash bucket length {} hash={}",
-                  tag_set_->bucket_size(long_hash), long_hash);
+                  all_tags.bucket_size(long_hash), long_hash);
 }
 
 void
@@ -3305,12 +3330,23 @@ Search::reportClkInfos() const
 {
   std::vector<const ClkInfo *> clk_infos;
   // set -> vector for sorting.
-  for (const ClkInfo *clk_info : *clk_info_set_)
-    clk_infos.push_back(clk_info);
+  for (const auto &shard : clk_info_shards_)
+    for (const ClkInfo *clk_info : shard->infos)
+      clk_infos.push_back(clk_info);
   sort(clk_infos, ClkInfoLess(this));
   for (const ClkInfo *clk_info : clk_infos)
     report_->report("{}", clk_info->to_string(this));
-  report_->report("{} clk infos", clk_info_set_->size());
+  report_->report("{} clk infos", clk_infos.size());
+}
+
+ClkInfoShard &
+Search::clkInfoShard(const ClkInfo *clk_info)
+{
+  // Use only exact fields of ClkInfo::cmp. Insertion delays can compare
+  // equal without having identical floating-point representations.
+  size_t key = clk_info->hasCrprClkPin() ? clk_info->crprClkVertexId(this) : 0;
+  key = (key * 31 + clk_info->scene()->index()) * 2 + clk_info->minMaxIndex();
+  return *clk_info_shards_[key % clk_info_shards_.size()];
 }
 
 const ClkInfo *
@@ -3330,15 +3366,18 @@ Search::findClkInfo(Scene *scene,
   const ClkInfo probe(scene, clk_edge, clk_src, is_propagated, gen_clk_src,
                       gen_clk_src_path, pulse_clk_sense, insertion, latency,
                       uncertainties, min_max, crpr_clk_path, this);
-  LockGuard lock(clk_info_lock_);
-  const ClkInfo *clk_info = findKey(*clk_info_set_, &probe);
-  if (clk_info == nullptr) {
-    clk_info = new ClkInfo(scene, clk_edge, clk_src, is_propagated, gen_clk_src,
-                           gen_clk_src_path, pulse_clk_sense, insertion, latency,
-                           uncertainties, min_max, crpr_clk_path, this);
-    clk_info_set_->insert(clk_info);
+  ClkInfoShard &shard = clkInfoShard(&probe);
+  LockGuard lock(shard.lock);
+  ClkInfoSet &infos = shard.infos;
+  auto pos = infos.lower_bound(&probe);
+  const ClkInfo *clk_info;
+  if (pos != infos.end() && !infos.key_comp()(&probe, *pos))
+    clk_info = *pos;
+  else {
+    clk_info = new ClkInfo(probe);
+    infos.emplace_hint(pos, clk_info);
     if (clk_info->crprPathRefsFilter())
-      made_filter_clk_info_ = true;
+      shard.made_filter = true;
   }
   return clk_info;
 }
@@ -3358,7 +3397,10 @@ Search::findClkInfo(Scene *scene,
 int
 Search::clkInfoCount() const
 {
-  return clk_info_set_->size();
+  size_t count = 0;
+  for (const auto &shard : clk_info_shards_)
+    count += shard->infos.size();
+  return count;
 }
 
 ArcDelay

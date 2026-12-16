@@ -175,6 +175,7 @@ TagGroupBldr::init(Vertex *vertex)
   vertex_ = vertex;
   path_index_map_.clear();
   paths_.clear();
+  candidates_.fill(0);
   has_clk_tag_ = false;
   has_genclk_src_tag_ = false;
   has_filter_tag_ = false;
@@ -196,17 +197,32 @@ TagGroupBldr::tagMatchPath(Tag *tag)
   return match;
 }
 
+size_t
+TagGroupBldr::candidateSlot(const Tag *tag) const
+{
+  size_t index = tag->scene()->index() * RiseFall::index_count + tag->rfIndex();
+  return (index * MinMax::index_count + tag->minMaxIndex()) % candidates_.size();
+}
+
 void
 TagGroupBldr::tagMatchPath(Tag *tag,
                            // Return values.
                            Path *&match,
                            size_t &path_index)
 {
-  // Find matching group tag.
-  // Match is not necessarily equal to original tag because it
-  // must only satisfy tagMatch.
-  bool exists;
-  findKeyValue(path_index_map_, tag, path_index, exists);
+  // A missing slot rules out a match. Only use an exact hit before CRPR
+  // pruning, which can remove map entries without compacting paths_.
+  size_t candidate = candidates_[candidateSlot(tag)];
+  bool exists = false;
+  if (candidate != 0) {
+    if (paths_.size() == path_index_map_.size()
+        && paths_[candidate - 1].tag(sta_) == tag) {
+      path_index = candidate - 1;
+      exists = true;
+    }
+    else
+      findKeyValue(path_index_map_, tag, path_index, exists);
+  }
   if (exists)
     match = &paths_[path_index];
   else {
@@ -265,6 +281,7 @@ TagGroupBldr::insertPath(Tag *tag,
 
 {
   size_t path_index = paths_.size();
+  candidates_[candidateSlot(tag)] = path_index + 1;
   path_index_map_[tag] = path_index;
   paths_.emplace_back(vertex_, tag, arrival, prev_path, prev_edge, prev_arc, sta_);
 

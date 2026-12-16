@@ -25,8 +25,11 @@
 #include "LibertyParser.hh"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <istream>
+#include <memory>
+#include <numeric>
 #include <regex>
 #include <streambuf>
 #include <string>
@@ -38,9 +41,11 @@
 #include "LibertyBinaryCommon.hh"
 #include "LibertyBinaryReader.hh"
 #include "LibertyParse.hh"
+#include "LibertyReaderPvt.hh"
 #include "LibertyScanner.hh"
 #include "Report.hh"
 #include "StringUtil.hh"
+#include "util/VisitBatches.hh"
 #include "util/gzstream.hh"
 
 namespace sta {
@@ -76,13 +81,13 @@ LibertyInputStreambuf::LibertyInputStreambuf(char *prefix,
 LibertyInputStreambuf::int_type
 LibertyInputStreambuf::underflow()
 {
-  return source_->sgetc();
+  return source_ ? source_->sgetc() : traits_type::eof();
 }
 
 LibertyInputStreambuf::int_type
 LibertyInputStreambuf::uflow()
 {
-  return source_->sbumpc();
+  return source_ ? source_->sbumpc() : traits_type::eof();
 }
 
 std::streamsize
@@ -92,7 +97,184 @@ LibertyInputStreambuf::xsgetn(char *dest,
   std::streamsize size = std::min<std::streamsize>(egptr() - gptr(), count);
   std::memcpy(dest, gptr(), size);
   gbump(static_cast<int>(size));
-  return size + source_->sgetn(dest + size, count - size);
+  return size + (source_ ? source_->sgetn(dest + size, count - size) : 0);
+}
+
+// OpenROAD fork: parse independent cell groups with the regular grammar.
+// Fall back at the first uncommitted batch on any syntax diagnostic.
+struct RetryLibertyParse
+{
+};
+
+Report *
+LibertyParser::report() const
+{
+  if (!report_)
+    throw RetryLibertyParse();
+  return report_;
+}
+
+LibertyGroup *
+LibertyParser::parseGroup(std::istream &input,
+                          int line_offset)
+{
+  line_offset_ = line_offset;
+  LibertyScanner scanner(&input, filename_, this, nullptr);
+  LibertyParse parser(&scanner, this);
+  try {
+    parser.parse();
+  }
+  catch (...) {
+    deleteGroups();
+    delete root_;
+    throw;
+  }
+  return root_;
+}
+
+// Resume at a verified group boundary. Supply an opening production for
+// Bison, reusing the existing library group and the visitor's current state.
+void
+LibertyParser::resume(std::string &text,
+                      size_t start,
+                      int line_offset,
+                      LibertyGroup *library)
+{
+  root_ = library;
+  line_offset_ = line_offset;
+  char prefix[] = "library(){";
+  LibertyInputStreambuf tail(text.data() + start, text.size() - start, nullptr);
+  LibertyInputStreambuf buffer(prefix, sizeof(prefix) - 1, &tail);
+  std::istream input(&buffer);
+  LibertyScanner scanner(&input, filename_, this, report_);
+  LibertyParse parser(&scanner, this);
+  try {
+    parser.parse();
+  }
+  catch (...) {
+    deleteGroups();
+    delete root_;
+    throw;
+  }
+}
+
+struct LibertySection
+{
+  size_t start;
+  int lines;
+  std::unique_ptr<LibertyGroup> group;
+};
+
+static std::vector<LibertySection>
+findLibertySections(const std::string &text,
+                    size_t end)
+{
+  // Line starts are candidates only. Each section must parse to exactly
+  // one group, so interleaved templates and split strings/comments fall back.
+  std::vector<LibertySection> sections;
+  if (end != std::string::npos && text[end] == '}'
+      && text.find("include_file") == std::string::npos
+      && text.find('\0') == std::string::npos) {
+    sections.push_back({0, 0, nullptr});
+    int lines = 0;
+    for (size_t pos = text.find("cell"); pos < end;
+         pos = text.find("cell", pos + 4)) {
+      size_t first = text.find_last_not_of(" \t", pos - 1);
+      size_t next = text.find_first_not_of(" \t", pos + 4);
+      if (pos > 0 && first != std::string::npos && text[first] == '\n'
+          && next < end && text[next] == '(') {
+        lines += std::count(text.data() + sections.back().start,
+                            text.data() + pos, '\n');
+        sections.push_back({pos, lines, nullptr});
+      }
+    }
+  }
+  return sections;
+}
+
+static bool
+parseCells(std::string &text,
+           std::string_view filename,
+           LibertyReader *visitor,
+           Report *report,
+           DispatchQueue *queue)
+{
+  size_t end = text.find_last_not_of(" \t\r\n;");
+  auto sections = findLibertySections(text, end);
+  bool parsed = false;
+  if (sections.size() >= 3) {
+    std::string header(text, 0, sections[1].start);
+    header += '}';
+    size_t begin = 0;
+    constexpr size_t max_batch = 48;
+    std::array<size_t, max_batch> order;
+    auto length = [&](size_t i) {
+      size_t stop = i + 1 < sections.size() ? sections[i + 1].start : end;
+      return stop - sections[i].start;
+    };
+    auto parse = [&](size_t offset, size_t) {
+      size_t i = order[offset];
+      LibertySection &section = sections[i];
+      char *data = i ? text.data() + section.start : header.data();
+      size_t size = i ? length(i) : header.size();
+      LibertyInputStreambuf buffer(data, size, nullptr);
+      std::istream input(&buffer);
+      LibertyParser reader(filename, nullptr, nullptr);
+      section.group.reset(reader.parseGroup(input, section.lines));
+      if (!section.group || section.group->type() != (i ? "cell" : "library"))
+        throw RetryLibertyParse();
+    };
+    // Bound the number of live syntax trees. A batch only reaches the
+    // visitor once every section in it has parsed successfully.
+    size_t threads = queue->getThreadCount();
+    size_t batch_size = sections.size() <= max_batch
+      ? sections.size() : std::clamp<size_t>(threads * 2, 12, max_batch);
+    bool retry = false;
+    while (begin < sections.size() && !retry) {
+      size_t count = std::min(batch_size, sections.size() - begin);
+      // Start large cells first, but always install them in source order.
+      std::iota(order.begin(), order.begin() + count, begin);
+      std::sort(order.begin(), order.begin() + count,
+                [&](size_t a, size_t b) { return length(a) > length(b); });
+      try {
+        visitBatches(queue, threads, count, parse);
+      }
+      catch (const RetryLibertyParse &) {
+        retry = true;
+      }
+      if (!retry) {
+        size_t first = begin;
+        if (begin == 0) {
+          LibertyGroup *library = sections.front().group.get();
+          visitor->begin(library, nullptr);
+          // The first cell consumes the library attributes.
+          LibertyGroup *cell = sections[1].group.release();
+          library->addSubgroup(cell);
+          visitor->end(cell, library);
+          first = 2;
+        }
+        for (size_t i = first; i < begin + count; i++)
+          visitor->readCellGroup(sections[i].group.get());
+        auto clear = [&](size_t i, size_t) {
+          if (order[i] >= first)
+            sections[order[i]].group.reset();
+        };
+        visitBatches(queue, threads, count, clear);
+        begin += count;
+      }
+    }
+    if (begin != 0) {
+      LibertyGroup *library = sections.front().group.release();
+      if (retry) {
+        LibertyParser reader(filename, visitor, report);
+        reader.resume(text, sections[begin].start, sections[begin].lines, library);
+      }
+      else
+        visitor->end(library, nullptr);
+      parsed = true;
+    }
+  }
+  return parsed;
 }
 
 // Binary liberty files are recognized by their magic number, so every caller
@@ -101,7 +283,8 @@ static void
 parseLibertyStream(std::istream *stream,
                    std::string_view filename,
                    LibertyGroupVisitor *library_visitor,
-                   Report *report)
+                   Report *report,
+                   DispatchQueue *queue)
 {
   char magic[liberty_binary_magic_size];
   stream->read(magic, sizeof(magic));
@@ -114,10 +297,31 @@ parseLibertyStream(std::istream *stream,
     bin_reader.read(&input);
   }
   else {
-    LibertyParser reader(filename, library_visitor, report);
-    LibertyScanner scanner(&input, filename, &reader, report);
-    LibertyParse parser(&scanner, &reader);
-    parser.parse();
+    std::string text;
+    bool parsed = false;
+    auto *visitor = dynamic_cast<LibertyReader *>(library_visitor);
+    if (queue && queue->getThreadCount() > 1 && visitor) {
+      // Bound the extra text and syntax trees. Replay the prefix on the
+      // original stream for larger libraries, FIFOs and unsupported layouts.
+      constexpr size_t limit = 96 * 1024 * 1024;
+      char block[65536];
+      while (text.size() < limit && input) {
+        input.read(block, sizeof(block));
+        if (text.size() == 256 * 1024 && input)
+          text.reserve(limit);
+        text.append(block, input.gcount());
+      }
+      if (input.eof() && text.size() >= 256 * 1024)
+        parsed = parseCells(text, filename, visitor, report, queue);
+    }
+    if (!parsed) {
+      LibertyInputStreambuf replay(text.data(), text.size(), input.rdbuf());
+      std::istream source(&replay);
+      LibertyParser reader(filename, library_visitor, report);
+      LibertyScanner scanner(&source, filename, &reader, report);
+      LibertyParse parser(&scanner, &reader);
+      parser.parse();
+    }
   }
 }
 // ---- OpenROAD fork: binary liberty support (end) ----
@@ -125,13 +329,14 @@ parseLibertyStream(std::istream *stream,
 void
 parseLibertyFile(std::string_view filename,
                  LibertyGroupVisitor *library_visitor,
-                 Report *report)
+                 Report *report,
+                 DispatchQueue *queue)
 {
   std::string fn(filename);
   gzstream::igzstream stream(fn.c_str());
   if (stream.is_open()) {
     // OpenROAD fork: binary liberty support.
-    parseLibertyStream(&stream, filename, library_visitor, report);
+    parseLibertyStream(&stream, filename, library_visitor, report, queue);
   }
   else
     throw FileNotReadable(filename);
@@ -157,7 +362,7 @@ LibertyParser::makeDefine(const LibertyAttrValueSeq *values,
                           int line)
 {
   LibertyDefine *define = nullptr;
-  if (values->size() == 3) {
+  if (values && values->size() == 3) {
     std::string &define_name = (*values)[0]->stringValue();
     const std::string &group_type_name = (*values)[1]->stringValue();
     const std::string &value_type_name = (*values)[2]->stringValue();
@@ -166,13 +371,15 @@ LibertyParser::makeDefine(const LibertyAttrValueSeq *values,
     define = new LibertyDefine(std::move(define_name), group_type, value_type, line);
     LibertyGroup *group = this->group();
     group->addDefine(define);
+  }
+  if (values) {
     for (auto value : *values)
       delete value;
     delete values;
   }
-  else
-    report_->fileWarn(24, filename_, line,
-                      "define does not have three arguments.");
+  if (!define)
+    report()->fileWarn(24, filename_, line,
+                       "define does not have three arguments.");
   return define;
 }
 
@@ -214,15 +421,23 @@ LibertyParser::groupBegin(std::string &&type,
                           LibertyAttrValueSeq *params,
                           int line)
 {
-  LibertyGroup *group = new LibertyGroup(std::move(type),
-                                         params
-                                         ? std::move(*params)
-                                         : LibertyAttrValueSeq(),
-                                         line);
-  delete params;
   LibertyGroup *parent_group = group_stack_.empty() ? nullptr : group_stack_.back();
-  group_visitor_->begin(group, parent_group);
+  LibertyGroup *group;
+  if (root_ && !parent_group && group_visitor_)
+    group = std::exchange(root_, nullptr);
+  else {
+    group = new LibertyGroup(std::move(type),
+                             params ? std::move(*params) : LibertyAttrValueSeq(),
+                             line);
+    delete params;
+    if (group_visitor_)
+      group_visitor_->begin(group, parent_group);
+  }
   group_stack_.push_back(group);
+  if (!group_visitor_ && parent_group
+      && (group->type() == "cell" || group->type() == "scaled_cell"
+          || group->type() == "library"))
+    throw RetryLibertyParse();
 }
 
 LibertyGroup *
@@ -233,7 +448,10 @@ LibertyParser::groupEnd()
   LibertyGroup *parent = group_stack_.empty() ? nullptr : group_stack_.back();
   if (parent)
     parent->addSubgroup(group);
-  group_visitor_->end(group, parent);
+  if (group_visitor_)
+    group_visitor_->end(group, parent);
+  else if (!parent)
+    root_ = group;
   return group;
 }
 
@@ -260,7 +478,8 @@ LibertyParser::makeSimpleAttr(std::string &&name,
   delete value;
   LibertyGroup *group = this->group();
   group->addAttr(attr);
-  group_visitor_->visitAttr(attr);
+  if (group_visitor_)
+    group_visitor_->visitAttr(attr);
   return attr;
 }
 
@@ -277,12 +496,17 @@ LibertyParser::makeComplexAttr(std::string &&name,
     return nullptr;  // Define is not a complex attr; already added to group
   }
   else {
+    if (!group_visitor_ && values && (name == "values" || name.starts_with("index_")))
+      LibertyReader::prepareTableValues(*values);
     LibertyComplexAttr *attr = new LibertyComplexAttr(std::move(name),
-                                                      std::move(*values), line);
+                                                      values ? std::move(*values)
+                                                             : LibertyAttrValueSeq(),
+                                                      line);
     delete values;
     LibertyGroup *group = this->group();
     group->addAttr(attr);
-    group_visitor_->visitAttr(attr);
+    if (group_visitor_)
+      group_visitor_->visitAttr(attr);
     return attr;
   }
 }
@@ -295,7 +519,10 @@ LibertyParser::makeVariable(std::string &&var,
   LibertyVariable *variable = new LibertyVariable(std::move(var), value, line);
   LibertyGroup *group = this->group();
   group->addVariable(variable);
-  group_visitor_->visitVariable(variable);
+  if (group_visitor_)
+    group_visitor_->visitVariable(variable);
+  else
+    throw RetryLibertyParse();
   return variable;
 }
 
@@ -383,7 +610,8 @@ LibertyScanner::fileEnd()
 void
 LibertyScanner::error(const char *msg)
 {
-  report_->fileError(1866, filename_, lineno(), "{}", msg);
+  reader_->report()->fileError(1866, filename_, lineno() + reader_->lineOffset(),
+                                "{}", msg);
 }
 
 ////////////////////////////////////////////////////////////////

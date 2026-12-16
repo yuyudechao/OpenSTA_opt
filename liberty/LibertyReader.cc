@@ -77,10 +77,11 @@ scaleFloats(FloatSeq &floats,
 LibertyLibrary *
 readLibertyFile(std::string_view filename,
                 bool infer_latches,
-                Network *network)
+                Network *network,
+                DispatchQueue *queue)
 {
   LibertyReader reader(filename, infer_latches, network);
-  return reader.readLibertyFile(filename);
+  return reader.readLibertyFile(filename, queue);
 }
 
 LibertyReader::LibertyReader(std::string_view filename,
@@ -97,10 +98,10 @@ LibertyReader::LibertyReader(std::string_view filename,
 }
 
 LibertyLibrary *
-LibertyReader::readLibertyFile(std::string_view filename)
+LibertyReader::readLibertyFile(std::string_view filename,
+                               DispatchQueue *queue)
 {
-  //::LibertyParse_debug = 1;
-  parseLibertyFile(filename, this, report_);
+  parseLibertyFile(filename, this, report_, queue);
   return library_;
 }
 
@@ -184,6 +185,16 @@ LibertyReader::endCell(const LibertyGroup *cell_group,
   if (!library_group->oneGroupOnly())
     readLibraryAttributes(library_group);
 
+  readCellGroup(cell_group);
+
+  // Delete the cell group and preceding library attributes
+  // and groups so they are not revisited and reduce memory peak.
+  library_group->clear();
+}
+
+void
+LibertyReader::readCellGroup(const LibertyGroup *cell_group)
+{
   if (cell_group->hasFirstParam()) {
     const std::string &name = cell_group->firstParam();
     debugPrint(debug_, "liberty", 1, "cell {}", name);
@@ -192,10 +203,6 @@ LibertyReader::endCell(const LibertyGroup *cell_group,
   }
   else
     warn(1193, cell_group, "cell missing name.");
-
-  // Delete the cell group and preceding library attributes
-  // and groups so they are not revisited and reduce memory peak.
-  library_group->clear();
 }
 
 void
@@ -3440,11 +3447,12 @@ LibertyReader::getAttrFloat(const LibertyComplexAttr *attr,
 // Parse string of comma separated floats.
 // Note that some brain damaged vendors (that used to "Think") are not
 // consistent about including the delimiters.
-void
-LibertyReader::appendFloats(const std::string &list,
-                            float scale,
-                            int line,
-                            FloatSeq &values)
+template <typename Invalid>
+static void
+parseFloatList(const std::string &list,
+               float scale,
+               FloatSeq &values,
+               Invalid invalid)
 {
   auto delimiter = [](char c) { return c == ' ' || c == ',' || c == '{' || c == '}'; };
   const char *pos = list.data();
@@ -3471,8 +3479,37 @@ LibertyReader::appendFloats(const std::string &list,
         if (valid)
           values.push_back(entry * scale);
         else
-          warn(1310, line, "{} is not a float.", token);
+          invalid(token);
       }
+    }
+  }
+}
+
+void
+LibertyReader::appendFloats(const std::string &list,
+                            float scale,
+                            int line,
+                            FloatSeq &values)
+{
+  parseFloatList(list, scale, values, [&](const std::string &token) {
+    warn(1310, line, "{} is not a float.", token);
+  });
+}
+
+// Leave invalid lists intact for diagnostics in file order. The serial
+// reader applies the library's units in the same way as for binary tables.
+void
+LibertyReader::prepareTableValues(LibertyAttrValueSeq &values)
+{
+  for (LibertyAttrValue *value : values) {
+    if (value->isString()) {
+      FloatSeq row;
+      row.reserve(8);
+      bool valid = true;
+      parseFloatList(value->stringValue(), 1.0F, row,
+                     [&](const std::string &) { valid = false; });
+      if (valid && !row.empty())
+        *value = LibertyAttrValue(std::move(row));
     }
   }
 }

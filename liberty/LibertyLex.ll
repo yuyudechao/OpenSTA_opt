@@ -172,7 +172,9 @@ EOL \r?\n
 	/* Send out of bound characters to parser. */
 .	{ return (int) yytext[0]; }
 
-<<EOF>> { if (stream_prev_)
+<<EOF>> { if (YY_START == comment && !report_)
+            error("incomplete comment");
+          if (stream_prev_)
             fileEnd();
           else
             yyterminate();

@@ -61,6 +61,9 @@ public:
   virtual std::pair<double, double> loadDelaySlew(const Pin *load_pin,
                                                   double elmore);
   double ceff() { return ceff_; }
+  void saveTableResult(float load,
+                       float delay,
+                       float slew);
 
   virtual void
   evalDmpEqns(Eigen::Vector3d &x,
@@ -128,6 +131,11 @@ protected:
   const Pvt *pvt_{nullptr};
   const GateTableModel *gate_model_{nullptr};
   double in_slew_{0.0};
+  // OpenROAD fork: reuse consecutive lookups at the same load.
+  float last_load_{0.0F};
+  float last_delay_{0.0F};
+  float last_slew_{0.0F};
+  bool have_load_{false};
   double c2_{0.0};
   double rpi_{0.0};
   double c1_{0.0};

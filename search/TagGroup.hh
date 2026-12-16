@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <vector>
 
@@ -155,6 +156,9 @@ protected:
   int default_path_count_{0};
   PathIndexMap path_index_map_;
   std::vector<Path>  paths_;
+  // OpenROAD fork: one candidate per scene, transition and analysis type.
+  std::array<size_t, 16> candidates_{};
+  size_t candidateSlot(const Tag *tag) const;
   bool has_clk_tag_{false};
   bool has_genclk_src_tag_{false};
   bool has_filter_tag_{false};

@@ -25,6 +25,7 @@
 #pragma once
 
 #include <functional>
+#include <iosfwd>
 #include <string_view>
 #include <vector>
 #include <map>
@@ -35,6 +36,7 @@
 
 namespace sta {
 
+class DispatchQueue;
 class Report;
 class LibertyGroupVisitor;
 class LibertyGroup;
@@ -69,7 +71,15 @@ public:
                 Report *report);
   const std::string &filename() const { return filename_; }
   void setFilename(std::string_view filename);
-  Report *report() const { return report_; }
+  Report *report() const;
+  // OpenROAD fork: isolated syntax pass, without visitor side effects.
+  int lineOffset() const { return line_offset_; }
+  LibertyGroup *parseGroup(std::istream &input,
+                           int line_offset);
+  void resume(std::string &text,
+              size_t start,
+              int line_offset,
+              LibertyGroup *library);
   LibertyDefine *makeDefine(const LibertyAttrValueSeq *values,
                            int line);
   LibertyAttrType attrValueType(const std::string &value_type_name);
@@ -101,6 +111,8 @@ private:
   LibertyGroupVisitor *group_visitor_;
   Report *report_;
   LibertyGroupSeq group_stack_;
+  int line_offset_{0};
+  LibertyGroup *root_{nullptr};
 };
 
 // Attribute values are a string, float or float sequence.
@@ -290,5 +302,6 @@ public:
 void
 parseLibertyFile(std::string_view filename,
                  LibertyGroupVisitor *library_visitor,
-                 Report *report);
+                 Report *report,
+                 DispatchQueue *queue = nullptr);
 } // namespace sta

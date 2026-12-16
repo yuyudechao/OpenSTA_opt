@@ -786,7 +786,8 @@ LibertyLibrary *
 Sta::readLibertyFile(std::string_view filename,
                      bool infer_latches)
 {
-  LibertyLibrary *liberty = sta::readLibertyFile(filename, infer_latches, network_);
+  LibertyLibrary *liberty = sta::readLibertyFile(filename, infer_latches,
+                                                 network_, dispatch_queue_);
   if (liberty) {
     if (cmd_scene_->name() == "default") {
       for (const MinMax *min_max : MinMax::range())

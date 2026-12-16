@@ -35,7 +35,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 #include <tuple>
@@ -76,7 +78,9 @@ gateModelRd(const LibertyCell *cell,
             double in_slew,
             double c2,
             double c1,
-            const Pvt *pvt);
+            const Pvt *pvt,
+            float &delay,
+            float &slew);
 
 ////////////////////////////////////////////////////////////////
 
@@ -122,6 +126,7 @@ DmpAlg::init(const LibertyLibrary *drvr_library,
   drvr_cell_ = drvr_cell;
   pvt_ = pvt;
   gate_model_ = gate_model;
+  have_load_ = false;
   rd_ = rd;
   in_slew_ = in_slew;
   c2_ = c2;
@@ -159,14 +164,30 @@ DmpAlg::findDriverParams(double ceff)
     showVo();
 }
 
+void
+DmpAlg::saveTableResult(float load,
+                        float delay,
+                        float slew)
+{
+  last_load_ = load;
+  last_delay_ = delay;
+  last_slew_ = slew;
+  have_load_ = true;
+}
+
 std::pair<double, double>
 DmpAlg::gateCapDelaySlew(double ceff)
 {
-  float model_delay, model_slew;
-  gate_model_->gateDelay(pvt_, in_slew_, ceff, model_delay, model_slew);
-  double delay = model_delay;
-  double slew = model_slew;
-  return {delay, slew};
+  // The first Newton step revisits the initial estimate. Only reuse the
+  // result for an identical float argument within this driver calculation.
+  const float load = ceff;
+  if (!have_load_
+      || std::bit_cast<uint32_t>(load) != std::bit_cast<uint32_t>(last_load_)) {
+    float delay, slew;
+    gate_model_->gateDelay(pvt_, in_slew_, load, delay, slew);
+    saveTableResult(load, delay, slew);
+  }
+  return {last_delay_, last_slew_};
 }
 
 std::tuple<double, double, double>
@@ -1076,8 +1097,9 @@ DmpCeffDelayCalc::setCeffAlgorithm(const LibertyLibrary *drvr_library,
                                    double c1)
 {
   double rd = 0.0;
+  float delay, slew;
   if (gate_model) {
-    rd = gateModelRd(drvr_cell, gate_model, rf, in_slew, c2, c1, pvt);
+    rd = gateModelRd(drvr_cell, gate_model, rf, in_slew, c2, c1, pvt, delay, slew);
     // Zero Rd means the table is constant and thus independent of load cap.
     if (rd < 1e-2
         // Rpi is small compared to Rd, which makes the load capacitive.
@@ -1095,6 +1117,8 @@ DmpCeffDelayCalc::setCeffAlgorithm(const LibertyLibrary *drvr_library,
     dmp_alg_ = &dmp_cap_;
   dmp_alg_->init(drvr_library, drvr_cell, pvt, gate_model, rf, rd, in_slew,
                  c2, rpi, c1);
+  if (gate_model)
+    dmp_alg_->saveTableResult(c1 + c2, delay, slew);
   debugPrint(debug_, "dmp_ceff", 3,
              "    DMP in_slew = {} c2 = {} rpi = {} c1 = {} Rd = {} ({} alg)",
              units_->timeUnit()->asString(in_slew),
@@ -1163,15 +1187,17 @@ gateModelRd(const LibertyCell *cell,
             double in_slew,
             double c2,
             double c1,
-            const Pvt *pvt)
+            const Pvt *pvt,
+            float &delay,
+            float &slew)
 {
   float cap1 = c1 + c2;
   float cap2 = cap1 + 1e-15;
-  float d1, d2, s1, s2;
-  gate_model->gateDelay(pvt, in_slew, cap1, d1, s1);
+  float d2, s2;
+  gate_model->gateDelay(pvt, in_slew, cap1, delay, slew);
   gate_model->gateDelay(pvt, in_slew, cap2, d2, s2);
   double vth = cell->libertyLibrary()->outputThreshold(rf);
-  float rd = -std::log(vth) * std::abs(d1 - d2) / (cap2 - cap1);
+  float rd = -std::log(vth) * std::abs(delay - d2) / (cap2 - cap1);
   return rd;
 }
 
