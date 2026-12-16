@@ -237,6 +237,7 @@ record_public_tests {
   slash_port_test
   spef_hier_reduce
   spef_hier_top
+  spef_parallel_build
   spef_parallel_read
   sta_cmd_unknown
   suppress_msg

@@ -28,14 +28,19 @@
 #include <exception>
 #include <streambuf>
 #include <stdexcept>
+#include <typeinfo>
 #include <vector>
 
+#include "ConcreteNetwork.hh"
+#include "ConcreteParasitics.hh"
+#include "ConcreteParasiticsPvt.hh"
 #include "DispatchQueue.hh"
+#include "SdcNetwork.hh"
 
 namespace sta {
 
-// OpenROAD fork: workers run the same grammar as the serial reader. Only the
-// caller resolves design objects, changes parasitics, and emits diagnostics.
+// OpenROAD fork: workers run the serial grammar and can build private RC
+// networks. Only the reader thread publishes them or emits diagnostics.
 struct SpefRecord
 {
   SpefOp op;
@@ -52,6 +57,7 @@ struct SpefChunk
   std::string text;
   std::string names;
   std::vector<SpefRecord> records;
+  ConcreteParasiticNetworkMap networks;
   DynamicLatch ready;
   std::exception_ptr error;
   bool retry{false};
@@ -96,8 +102,26 @@ SpefReader::SpefReader(const SpefReader &reader,
   StaState(&reader),
   chunk_(&chunk),
   filename_(reader.filename_),
-  divider_(reader.divider_)
+  instance_(reader.instance_),
+  pin_cap_included_(reader.pin_cap_included_),
+  keep_coupling_caps_(reader.keep_coupling_caps_),
+  coupling_cap_factor_(reader.coupling_cap_factor_),
+  divider_(reader.divider_),
+  delimiter_(reader.delimiter_),
+  cap_scale_(reader.cap_scale_),
+  res_scale_(reader.res_scale_),
+  parasitics_(reader.parasitics_)
 {
+}
+
+Parasitic *
+SpefReader::makeChunkNetwork(const Net *net)
+{
+  auto [iter, inserted] = chunk_->networks.try_emplace(net, network_);
+  if (!inserted)
+    throw SpefRetry{};
+  iter->second.clear(net, pin_cap_included_);
+  return &iter->second;
 }
 
 void
@@ -182,6 +206,7 @@ readChunk(std::istream &input,
           SpefChunk &chunk)
 {
   constexpr size_t block_size = 256 * 1024;
+  chunk.networks.clear();
   chunk.names.clear();
   chunk.records.clear();
   chunk.retry = false;
@@ -242,6 +267,20 @@ SpefReader::parseChunk(SpefChunk &chunk) const
     SpefBuffer buffer(chunk.text);
     std::istream stream(&buffer);
     chunk.retry = !reader.parseStream(stream, chunk.line, true);
+    // Only the standalone implementation has read-only network lookups
+    // and per-network device storage. Preserve serial tracing and reduction.
+    if (!chunk.retry && !reduce_ && !trace_lookups_ && name_map_.empty()
+        && typeid(*network_) == typeid(ConcreteNetwork)
+        && typeid(*sdc_network_) == typeid(SdcNetwork)
+        && typeid(*parasitics_) == typeid(ConcreteParasitics)) {
+      try {
+        reader.replay(chunk);
+      }
+      catch (...) {
+        // Replay duplicate nets, diagnostics and lookup errors in input order.
+        chunk.networks.clear();
+      }
+    }
   }
   catch (const SpefRetry &) {
     chunk.retry = true;
@@ -303,7 +342,9 @@ SpefReader::readParallel(std::istream &input)
             success = parseStream(remaining, chunk.line, true);
             at_end = true;
           }
-          else
+          else if (chunk.networks.empty()
+                   || !static_cast<ConcreteParasitics *>(parasitics_)
+                         ->mergeNetworks(chunk.networks))
             replay(chunk);
         }
       }

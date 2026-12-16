@@ -24,7 +24,9 @@
 
 #include "GraphDelayCalc.hh"
 
+#include <algorithm>
 #include <array>
+#include <memory>
 #include <cmath>
 #include <set>
 #include <string_view>
@@ -55,6 +57,7 @@
 #include "Variables.hh"
 #include "search/Latches.hh"
 #include "search/Levelize.hh"
+#include "util/VisitBatches.hh"
 
 namespace sta {
 
@@ -370,8 +373,7 @@ GraphDelayCalc::findDelays(Level level)
 
   // Timing checks require slews at both ends of the arc,
   // so find their delays after all slews are known.
-  for (Edge *check_edge : invalid_check_edges_)
-    findCheckEdgeDelays(check_edge, arc_delay_calc_);
+  findCheckDelays();
   invalid_check_edges_.clear();
 
   for (Edge *latch_edge : invalid_latch_edges_)
@@ -868,7 +870,7 @@ GraphDelayCalc::hasMultiDrvrs(Vertex *drvr_vertex)
     VertexInEdgeIterator edge_iter(load_vertex, graph_);
     while (edge_iter.hasNext()) {
       Edge *edge = edge_iter.next();
-      if (edge->isWire()) {
+      if (edge->isWire() && (drvr_count || edge_iter.hasNext())) {
         Vertex *drvr = edge->from(graph_);
         if (isLeafDriver(drvr->pin(), network_))
           drvr_count++;
@@ -886,8 +888,7 @@ isLeafBidirectLoad(const Pin *pin,
                    const Network *network)
 {
   const PortDirection *dir = network->direction(pin);
-  const Instance *inst = network->instance(pin);
-  return network->isLeaf(inst) && dir->isBidirect();
+  return dir->isBidirect() && network->isLeaf(pin);
 }
 
 Vertex *
@@ -1792,7 +1793,37 @@ GraphDelayCalc::edgeFromSlew(const Vertex *from_vertex,
   }
 }
 
+// OpenROAD fork: checks write disjoint edge delays. Related outputs may
+// reduce a shared network, so retain serial evaluation for those checks.
 void
+GraphDelayCalc::findCheckDelays()
+{
+  const EdgeSet &checks = invalid_check_edges_;
+  if (thread_count_ > 1 && checks.size() >= 256 && !debug_->check("delay_calc", 1)
+      && std::none_of(checks.begin(), checks.end(), [](Edge *edge) {
+           return edge->timingArcSet()->relatedOut() != nullptr;
+         })) {
+    std::vector<std::unique_ptr<ArcDelayCalc>> calcs(thread_count_);
+    for (auto &calc : calcs)
+      calc.reset(arc_delay_calc_->copy());
+    auto compute = [&](Edge *edge, char &changed, size_t worker) {
+      changed = findCheckEdgeDelays(edge, calcs[worker].get());
+    };
+    auto notify = [&](Edge *edge, char changed) {
+      if (changed && observer_)
+        observer_->checkDelayChangedTo(edge->to(graph_));
+    };
+    visitInOrder<char>(dispatch_queue_, thread_count_, checks, compute, notify);
+  }
+  else {
+    for (Edge *edge : checks) {
+      if (findCheckEdgeDelays(edge, arc_delay_calc_) && observer_)
+        observer_->checkDelayChangedTo(edge->to(graph_));
+    }
+  }
+}
+
+bool
 GraphDelayCalc::findCheckEdgeDelays(Edge *edge,
                                     ArcDelayCalc *arc_delay_calc)
 {
@@ -1854,15 +1885,14 @@ GraphDelayCalc::findCheckEdgeDelays(Edge *edge,
                        delayAsString(check_delay, this));
             graph_->setArcDelay(edge, arc, ap_index, check_delay);
             delay_changed = true;
-            arc_delay_calc_->finishDrvrPin();
+            arc_delay_calc->finishDrvrPin();
           }
         }
       }
     }
   }
 
-  if (delay_changed && observer_)
-    observer_->checkDelayChangedTo(to_vertex);
+  return delay_changed;
 }
 
 // Use clock slew for timing check clock edges.

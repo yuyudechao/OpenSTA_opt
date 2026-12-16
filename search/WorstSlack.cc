@@ -33,6 +33,7 @@
 #include "Report.hh"
 #include "Scene.hh"
 #include "Search.hh"
+#include "util/VisitBatches.hh"
 
 namespace sta {
 
@@ -155,8 +156,10 @@ WorstSlack::initQueue(PathAPIndex path_ap_index)
   worst_vertex_ = nullptr;
   worst_slack_ = slack_init_;
   slack_threshold_ = slack_init_;
-  for (Vertex *vertex : search_->endpoints()) {
-    Slack slack = search_->wnsSlack(vertex, path_ap_index);
+  auto compute = [&](Vertex *vertex, Slack &slack, size_t) {
+    slack = search_->wnsSlack(vertex, path_ap_index);
+  };
+  auto save = [&](Vertex *vertex, const Slack &slack) {
     if (!delayEqual(slack, slack_init_, this)) {
       if (delayLess(slack, worst_slack_, this))
         setWorstSlack(vertex, slack);
@@ -166,7 +169,9 @@ WorstSlack::initQueue(PathAPIndex path_ap_index)
       if (queue_size >= max_queue_size_)
         sortQueue(path_ap_index);
     }
-  }
+  };
+  size_t threads = debug_->check("search", 2) ? 1 : thread_count_;
+  visitInOrder<Slack>(dispatch_queue_, threads, search_->endpoints(), compute, save);
   debugPrint(debug_, "wns", 3, "threshold {}",
              delayAsString(slack_threshold_, MinMax::max(), this));
   //checkQueue();

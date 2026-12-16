@@ -27,11 +27,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <exception>
 
 #include "ContainerHelpers.hh"
 #include "Debug.hh"
-#include "DispatchQueue.hh"
 #include "FuncExpr.hh"
 #include "Liberty.hh"
 #include "MinMax.hh"
@@ -46,6 +44,7 @@
 #include "TimingRole.hh"
 #include "Transition.hh"
 #include "Variables.hh"
+#include "util/VisitBatches.hh"
 
 namespace sta {
 
@@ -100,35 +99,10 @@ struct GraphBuildPin
 template <typename Visit>
 void
 Graph::visitBuildBatches(size_t count,
-                        Visit visit)
+                         Visit visit)
 {
-  std::atomic<size_t> next{0};
-  std::exception_ptr error;
-  std::mutex error_lock;
-  auto work = [&](size_t) {
-    try {
-      for (size_t i = next.fetch_add(1, std::memory_order_relaxed); i < count;
-           i = next.fetch_add(1, std::memory_order_relaxed))
-        visit(i);
-    }
-    catch (...) {
-      std::lock_guard lock(error_lock);
-      error = std::current_exception();
-      next.store(count, std::memory_order_relaxed);
-    }
-  };
-  try {
-    for (size_t i = 1; i < std::min(count, thread_count_); i++)
-      dispatch_queue_->dispatch(work);
-  }
-  catch (...) {
-    dispatch_queue_->finishTasks();
-    throw;
-  }
-  work(0);
-  dispatch_queue_->finishTasks();
-  if (error)
-    std::rethrow_exception(error);
+  visitBatches(dispatch_queue_, thread_count_, count,
+               [&](size_t i, size_t) { visit(i); });
 }
 
 Graph::Graph(StaState *sta,

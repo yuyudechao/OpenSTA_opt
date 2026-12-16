@@ -445,13 +445,17 @@ SpefReader::dspfBegin(Net *net)
   if (net) {
     // Even at the top scope a *D_NET name can refer to a child net.
     const Net *dspef_net = network_->highestConnectedNet(net);
-    // Reduced models made from the network before this read are stale.
-    parasitics_->deleteReducedParasitics(dspef_net);
-    parasitic_ = parasitics_->findParasiticNetwork(dspef_net);
-    if (parasitic_ == nullptr || parasitics_->net(parasitic_) == nullptr)
-      parasitic_ = parasitics_->makeParasiticNetwork(dspef_net, pin_cap_included_);
-    else if (replace_)
-      parasitics_->clearParasiticNetwork(parasitic_, pin_cap_included_);
+    if (chunk_)
+      parasitic_ = makeChunkNetwork(dspef_net);
+    else {
+      // Reduced models made from the network before this read are stale.
+      parasitics_->deleteReducedParasitics(dspef_net);
+      parasitic_ = parasitics_->findParasiticNetwork(dspef_net);
+      if (parasitic_ == nullptr || parasitics_->net(parasitic_) == nullptr)
+        parasitic_ = parasitics_->makeParasiticNetwork(dspef_net, pin_cap_included_);
+      else if (replace_)
+        parasitics_->clearParasiticNetwork(parasitic_, pin_cap_included_);
+    }
     net_ = net;
     for (auto &entry : nodes_)
       entry.object = nullptr;

@@ -144,6 +144,7 @@ private:
   bool readParallel(std::istream &input);
   void parseChunk(SpefChunk &chunk) const;
   void replay(const SpefChunk &chunk);
+  Parasitic *makeChunkNetwork(const Net *net);
   void applyOp(SpefOp op,
                std::string_view first,
                std::string_view second,

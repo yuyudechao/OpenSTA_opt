@@ -300,7 +300,8 @@ protected:
                              const Scene *scene,
                              const MinMax *min_max);
   void findLatchEdgeDelays(Edge *edge);
-  void findCheckEdgeDelays(Edge *edge,
+  void findCheckDelays();
+  bool findCheckEdgeDelays(Edge *edge,
                            ArcDelayCalc *arc_delay_calc);
   void deleteMultiDrvrNets();
   Slew checkEdgeClkSlew(const Vertex *from_vertex,

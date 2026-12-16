@@ -1219,6 +1219,27 @@ ConcreteParasitics::findParasiticNetwork(const Pin *pin)
   return nullptr;
 }
 
+// OpenROAD fork: publish complete networks on the reader thread. An existing
+// network needs ordered replay for both incremental and replacement reads.
+bool
+ConcreteParasitics::mergeNetworks(ConcreteParasiticNetworkMap &networks)
+{
+  bool disjoint = !networks.empty()
+    && std::none_of(networks.begin(), networks.end(), [this](const auto &entry) {
+         return parasitic_network_map_.contains(entry.first);
+       });
+  if (disjoint) {
+    for (const auto &entry : networks) {
+      for (const Pin *pin : *network_->drivers(entry.first)) {
+        if (!drvr_parasitic_map_.try_emplace(pin).second)
+          deleteDrvrReducedParasitics(pin);
+      }
+    }
+    parasitic_network_map_.merge(networks);
+  }
+  return disjoint;
+}
+
 Parasitic *
 ConcreteParasitics::makeParasiticNetwork(const Net *net,
                                          bool includes_pin_caps)

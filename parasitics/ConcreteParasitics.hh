@@ -60,6 +60,7 @@ public:
   const std::string &name() const override { return name_; };
   const std::string &filename() const override { return filename_; };
   bool haveParasitics() override;
+  bool mergeNetworks(ConcreteParasiticNetworkMap &networks);
   void clear() override;
 
   void deleteParasitics() override;

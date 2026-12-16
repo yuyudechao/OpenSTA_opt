@@ -1564,9 +1564,12 @@ ConcreteNetwork::visitConnectedPins(const Net *net,
                                     NetSet &visited_nets) const
 {
   if (!visited_nets.contains(net)) {
-    visited_nets.insert(net);
-    // Search up from net terminals.
+    // OpenROAD fork: a flat net cannot be revisited. Defer allocating the
+    // first set node until the walk crosses a hierarchical terminal.
     const ConcreteNet *cnet = reinterpret_cast<const ConcreteNet*>(net);
+    if (cnet->terms_ || !visited_nets.empty())
+      visited_nets.insert(net);
+    // Search up from net terminals.
     for (ConcreteTerm *term = cnet->terms_; term; term = term->net_next_) {
       ConcretePin *above_pin = term->pin_;
       if (above_pin) {
@@ -1585,9 +1588,12 @@ ConcreteNetwork::visitConnectedPins(const Net *net,
       ConcreteTerm *below_term = pin->term_;
       if (below_term) {
         ConcreteNet *below_net = below_term->net_;
-        if (below_net)
+        if (below_net) {
+          if (visited_nets.empty())
+            visited_nets.insert(net);
           visitConnectedPins(reinterpret_cast<Net*>(below_net),
                              visitor, visited_nets);
+        }
       }
     }
   }

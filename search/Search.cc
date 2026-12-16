@@ -79,6 +79,7 @@
 #include "VertexVisitor.hh"
 #include "VisitPathEnds.hh"
 #include "WorstSlack.hh"
+#include "util/VisitBatches.hh"
 
 namespace sta {
 
@@ -3511,16 +3512,6 @@ Search::findRequireds(Level level)
   stats.report("Find requireds");
 }
 
-void
-Search::seedRequireds()
-{
-  ensureDownstreamClkPins();
-  for (Vertex *vertex : endpoints())
-    seedRequired(vertex);
-  requireds_seeded_ = true;
-  requireds_exist_ = true;
-}
-
 VertexSet &
 Search::endpoints()
 {
@@ -3678,6 +3669,35 @@ FindEndRequiredVisitor::visit(PathEnd *path_end)
     Required required = path_end->requiredTime(sta_);
     required_cmp_.requiredSet(path_index, required, min_max, sta_);
   }
+}
+
+void
+Search::seedRequireds()
+{
+  ensureDownstreamClkPins();
+  const VertexSet &ends = endpoints();
+  if (thread_count_ <= 1 || ends.size() < 256 || debug_->check("search", 2)) {
+    for (Vertex *vertex : ends)
+      seedRequired(vertex);
+  }
+  else {
+    // OpenROAD fork: evaluate independent path ends in parallel. Publish
+    // required times and enqueue fanin in the original endpoint order.
+    const SceneSet scenes = Scene::sceneSet(scenes_);
+    required_iter_->ensureSize();
+    auto compute = [&](Vertex *vertex, RequiredCmp &result, size_t) {
+      result.requiredsInit(vertex, this);
+      FindEndRequiredVisitor seeder(result, this);
+      visit_path_ends_->visitPathEnds(vertex, scenes, MinMaxAll::all(), false, &seeder);
+    };
+    auto save = [&](Vertex *vertex, RequiredCmp &result) {
+      if (result.requiredsSave(vertex, this))
+        required_iter_->enqueueFanin(vertex);
+    };
+    visitInOrder<RequiredCmp>(dispatch_queue_, thread_count_, ends, compute, save);
+  }
+  requireds_seeded_ = true;
+  requireds_exist_ = true;
 }
 
 void
@@ -4158,13 +4178,16 @@ Search::findTotalNegativeSlacks()
     tns_[i] = 0.0;
     tns_slacks_[i].clear();
   }
-  for (Vertex *vertex : endpoints()) {
-    // No locking required.
-    SlackSeq slacks(path_count);
+  auto compute = [&](Vertex *vertex, SlackSeq &slacks, size_t) {
+    slacks.resize(path_count);
     wnsSlacks(vertex, slacks);
+  };
+  auto save = [&](Vertex *vertex, const SlackSeq &slacks) {
     for (size_t i = 0; i < path_count; i++)
       tnsIncr(vertex, slacks[i], i);
-  }
+  };
+  size_t threads = debug_->check("search", 2) ? 1 : thread_count_;
+  visitInOrder<SlackSeq>(dispatch_queue_, threads, endpoints(), compute, save);
   tns_exists_ = true;
 }
 
