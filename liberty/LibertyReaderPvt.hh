@@ -61,6 +61,7 @@ using LibraryGroupVisitor = void (LibertyReader::*)(const LibertyGroup *group,
 using LibraryGroupVisitorMap = std::unordered_map<std::string, LibraryGroupVisitor>;
 using LibertyPortGroupMap = std::map<const LibertyGroup*, LibertyPortSeq,
                                      LibertyGroupLineLess>;
+using PowerWhenMap = std::unordered_map<std::string_view, std::shared_ptr<FuncExpr>>;
 using OutputWaveformSeq = std::vector<OutputWaveform>;
 
 class LibertyReader : public LibertyGroupVisitor
@@ -367,7 +368,8 @@ protected:
 
   void readInternalPowerGroups(LibertyCell *cell,
                                const LibertyPortSeq &ports,
-                               const LibertyGroup *port_group);
+                               const LibertyGroup *port_group,
+                               PowerWhenMap &conditions);
   void readLeakageGrouops(LibertyCell *cell,
                           const LibertyGroup *cell_group);
   void readGeneratedClocks(LibertyCell *cell,

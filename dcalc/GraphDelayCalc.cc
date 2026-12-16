@@ -978,8 +978,8 @@ GraphDelayCalc::initLoadSlews(Vertex *drvr_vertex)
   }
 }
 
-// Connected capacitances are independent of the input timing arc. Keep the
-// four most recent scene values only for the duration of a driver evaluation.
+// Connected capacitances are independent of the input timing arc. Keep a
+// bounded set of scenes so successive arcs can reuse the same corner values.
 struct DriverCapEntry
 {
   const Scene *scene{nullptr};
@@ -989,8 +989,18 @@ struct DriverCapEntry
 class DriverNetCaps
 {
 public:
-  std::array<std::array<DriverCapEntry, RiseFall::index_count>,
-             MinMax::index_count> entries;
+  DriverCapEntry *entry(const Scene *scene,
+                        const MinMax *min_max,
+                        const RiseFall *rf)
+  {
+    auto &slot = entries_[scene->index() % entries_.size()];
+    return &slot[min_max->index()][rf->index()];
+  }
+
+private:
+  using SceneCaps = std::array<std::array<DriverCapEntry, RiseFall::index_count>,
+                               MinMax::index_count>;
+  std::array<SceneCaps, 4> entries_;
 };
 
 void
@@ -1590,7 +1600,7 @@ GraphDelayCalc::parasiticLoad(const Pin *drvr_pin,
   Parasitics *parasitics = scene->parasitics(min_max);
   bool has_net_load;
   DriverCapEntry *entry = net_caps
-    ? &net_caps->entries[min_max->index()][rf->index()] : nullptr;
+    ? net_caps->entry(scene, min_max, rf) : nullptr;
   if (entry && entry->scene == scene) {
     pin_cap = entry->caps.pinCap();
     wire_cap = entry->caps.wireCap();

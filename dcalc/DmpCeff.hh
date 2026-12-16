@@ -94,13 +94,12 @@ protected:
   void showFvec(const Eigen::Vector3d &fvec);
   void showJacobian(const Eigen::Matrix3d &fjac);
   std::pair<double, double> findDriverDelaySlew();
-  double findVoCrossing(double vth,
-                        double t_lower,
-                        double t_upper);
+  template <class Waveform>
+  std::pair<double, double> findDelaySlew(Waveform voltage,
+                                         double upper,
+                                         std::string_view failure);
+  virtual void initLoadCoefficients() {}
   void showVo();
-  double findVlCrossing(double vth,
-                        double t_lower,
-                        double t_upper);
   void showVl();
   void fail(std::string_view reason);
 
@@ -231,6 +230,7 @@ public:
 protected:
   double voCrossingUpperBound() override;
   std::pair<double, double> V0(double t) override;
+  void initLoadCoefficients() override;
   std::pair<double, double> Vl0(double t) override;
 
 private:
@@ -250,6 +250,11 @@ private:
   double k2_{0.0};
   double k3_{0.0};
   double k4_{0.0};
+  // Load waveform coefficients for the current Elmore delay.
+  double d1_{0.0};
+  double d3_{0.0};
+  double d4_{0.0};
+  double d5_{0.0};
   // Ipi coefficients.
   double A_{0.0};
   double B_{0.0};
@@ -291,6 +296,7 @@ public:
 
 protected:
   std::pair<double, double> V0(double t) override;
+  void initLoadCoefficients() override;
   std::pair<double, double> Vl0(double t) override;
   double voCrossingUpperBound() override;
 
@@ -303,6 +309,10 @@ private:
   double k1_{0.0};
   double k2_{0.0};
   double k3_{0.0};
+  // Load waveform coefficients for the current Elmore delay.
+  double d1_{0.0};
+  double d3_{0.0};
+  double d5_{0.0};
 };
 
 // Delay calculator using Dartu/Menezes/Pileggi effective capacitance

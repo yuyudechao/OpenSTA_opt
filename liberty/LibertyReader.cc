@@ -994,11 +994,13 @@ LibertyReader::readCell(LibertyCell *cell,
   for (auto const &[port_group, ports] : port_group_map)
     readPortDir(ports, port_group);
 
+  // OpenROAD fork: the attributes and their port bindings live for this cell.
+  PowerWhenMap conditions;
   for (auto const &[port_group, ports] : port_group_map) {
     readPortAttributes(cell, ports, port_group);
     makePortFuncs(cell, ports, port_group);
     makeTimingArcs(cell, ports, port_group);
-    readInternalPowerGroups(cell, ports, port_group);
+    readInternalPowerGroups(cell, ports, port_group, conditions);
   }
 
   cell->finish(infer_latches_, report_, debug_);
@@ -2853,16 +2855,25 @@ LibertyReader::readGeneratedClockShifts(const LibertyGroup *gen_clk_group)
 void
 LibertyReader::readInternalPowerGroups(LibertyCell *cell,
                                        const LibertyPortSeq &ports,
-                                       const LibertyGroup *port_group)
+                                       const LibertyGroup *port_group,
+                                       PowerWhenMap &conditions)
 {
   for (LibertyPort *port : ports) {
     for (const LibertyGroup *ipwr_group : port_group->findSubgroups("internal_power")) {
       LibertyPortSeq related_ports = findLibertyPorts(cell, ipwr_group, "related_pin");
       LibertyPort *related_pg_port = findLibertyPort(cell, ipwr_group, "related_pg_pin");
       std::shared_ptr<FuncExpr> when;
-      FuncExpr *when1 = readFuncExpr(cell, ipwr_group, "when");
-      if (when1)
-        when = std::shared_ptr<FuncExpr>(when1);
+      const std::string &expr = ipwr_group->findAttrString("when");
+      if (!expr.empty()) {
+        auto iter = conditions.find(expr);
+        if (iter != conditions.end())
+          when.reset(iter->second->copy());
+        else {
+          when.reset(parseFunc(expr, "when", cell, ipwr_group->line()));
+          if (when)
+            conditions.emplace(expr, when);
+        }
+      }
       InternalPowerModels models{};
       // rise/fall_power group
       for (const RiseFall *rf : RiseFall::range()) {

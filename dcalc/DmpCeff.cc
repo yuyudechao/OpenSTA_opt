@@ -274,34 +274,43 @@ DmpAlg::showJacobian(const Eigen::Matrix3d &fjac)
   }
 }
 
+// OpenROAD fork: the three threshold searches share their bracket endpoints.
+// Evaluate the actual voltage at the estimated delay, since it may differ
+// from the threshold by the root solver's convergence tolerance.
+template <class Waveform>
+std::pair<double, double>
+DmpAlg::findDelaySlew(Waveform voltage,
+                      double upper,
+                      std::string_view failure)
+{
+  auto crossing = [&](double threshold, double t1, double v1, double t2, double v2) {
+    FindRootFunc func = [&](double t, double &y, double &dy) {
+      auto [v, dv] = voltage(t);
+      y = v - threshold;
+      dy = dv;
+    };
+    auto [time, failed] = findRoot(func, t1, v1 - threshold, t2, v2 - threshold,
+                                   vth_time_tol_, find_root_max_iter_);
+    if (failed)
+      throw DmpError(failure);
+    return time;
+  };
+
+  double start = voltage(t0_).first;
+  double end = voltage(upper).first;
+  double delay = crossing(vth_, t0_, start, upper, end);
+  double middle = voltage(delay).first;
+  double tl = crossing(vl_, t0_, start, delay, middle);
+  double th = crossing(vh_, delay, middle, upper, end);
+  return {delay, (th - tl) / slew_derate_};
+}
+
 std::pair<double, double>
 DmpAlg::findDriverDelaySlew()
 {
-  double t_upper = voCrossingUpperBound();
-  double delay = findVoCrossing(vth_, t0_, t_upper);
-  double tl = findVoCrossing(vl_, t0_, delay);
-  double th = findVoCrossing(vh_, delay, t_upper);
-  // Convert measured slew to table slew.
-  double slew = (th - tl) / slew_derate_;
-  return {delay, slew};
-}
-
-// Find t such that vo(t)=v.
-double
-DmpAlg::findVoCrossing(double vth,
-                       double t_lower,
-                       double t_upper)
-{
-  FindRootFunc vo_func = [&](double t, double &y, double &dy) {
-    auto [vo, dvo_dt] = Vo(t);
-    y = vo - vth;
-    dy = dvo_dt;
-  };
-  auto [t_vth, failed] = findRoot(vo_func, t_lower, t_upper, vth_time_tol_,
-                                  find_root_max_iter_);
-  if (failed)
-    throw DmpError("find Vo crossing failed");
-  return t_vth;
+  return findDelaySlew([this](double t) { return Vo(t); },
+                       voCrossingUpperBound(),
+                       "find Vo crossing failed");
 }
 
 std::pair<double, double>
@@ -360,17 +369,14 @@ DmpAlg::loadDelaySlew(const Pin *,
   try {
     elmore_ = elmore;
     p3_ = 1.0 / elmore;
+    initLoadCoefficients();
     if (debug_->check("dmp_ceff", 4))
       showVl();
-    double t_lower = t0_;
-    double t_upper = vlCrossingUpperBound();
-    double load_delay = findVlCrossing(vth_, t_lower, t_upper);
-    double tl = findVlCrossing(vl_, t_lower, load_delay);
-    double th = findVlCrossing(vh_, load_delay, t_upper);
+    auto [load_delay, slew] = findDelaySlew([this](double t) { return Vl(t); },
+                                            vlCrossingUpperBound(),
+                                            "find Vl crossing failed");
     // Measure delay from Vo, the load dependent source excitation.
     double delay = load_delay - vo_delay_;
-    // Convert measured slew to reported/table slew.
-    double slew = (th - tl) / slew_derate_;
     if (delay < 0.0) {
       // Only report a problem if the difference is significant.
       if (-delay > vth_time_tol_ * vo_delay_)
@@ -391,24 +397,6 @@ DmpAlg::loadDelaySlew(const Pin *,
     double slew = drvr_slew_;
     return {delay, slew};
   }
-}
-
-// Find t such that vl(t)=v.
-double
-DmpAlg::findVlCrossing(double vth,
-                       double t_lower,
-                       double t_upper)
-{
-  FindRootFunc vl_func = [&](double t, double &y, double &dy) {
-    auto [vl, vl_dt] = Vl(t);
-    y = vl - vth;
-    dy = vl_dt;
-  };
-  auto [t_vth, failed] = findRoot(vl_func, t_lower, t_upper, vth_time_tol_,
-                                  find_root_max_iter_);
-  if (failed)
-    throw DmpError("find Vl crossing failed");
-  return t_vth;
 }
 
 double
@@ -740,19 +728,24 @@ DmpPi::V0(double t)
   return {vo, dvo_dt};
 }
 
+void
+DmpPi::initLoadCoefficients()
+{
+  d1_ = k0_ * (k1_ - k2_ / p3_);
+  d3_ = -p3_ * k0_ * k3_ / (p1_ - p3_);
+  d4_ = -p3_ * k0_ * k4_ / (p2_ - p3_);
+  d5_ =
+      k0_ * (k2_ / p3_ - k1_ + p3_ * k3_ / (p1_ - p3_) + p3_ * k4_ / (p2_ - p3_));
+}
+
 std::pair<double, double>
 DmpPi::Vl0(double t)
 {
-  double D1 = k0_ * (k1_ - k2_ / p3_);
-  double D3 = -p3_ * k0_ * k3_ / (p1_ - p3_);
-  double D4 = -p3_ * k0_ * k4_ / (p2_ - p3_);
-  double D5 =
-      k0_ * (k2_ / p3_ - k1_ + p3_ * k3_ / (p1_ - p3_) + p3_ * k4_ / (p2_ - p3_));
   double exp_p1 = expApprox(-p1_ * t);
   double exp_p2 = expApprox(-p2_ * t);
   double exp_p3 = expApprox(-p3_ * t);
-  double vl = D1 + t + D3 * exp_p1 + D4 * exp_p2 + D5 * exp_p3;
-  double dvl_dt = 1.0 - D3 * p1_ * exp_p1 - D4 * p2_ * exp_p2 - D5 * p3_ * exp_p3;
+  double vl = d1_ + t + d3_ * exp_p1 + d4_ * exp_p2 + d5_ * exp_p3;
+  double dvl_dt = 1.0 - d3_ * p1_ * exp_p1 - d4_ * p2_ * exp_p2 - d5_ * p3_ * exp_p3;
   return {vl, dvl_dt};
 }
 
@@ -877,16 +870,21 @@ DmpZeroC2::V0(double t)
   return {vo, dvo_dt};
 }
 
+void
+DmpZeroC2::initLoadCoefficients()
+{
+  d1_ = k0_ * (k1_ - k2_ / p3_);
+  d3_ = -p3_ * k0_ * k3_ / (p1_ - p3_);
+  d5_ = k0_ * (k2_ / p3_ - k1_ + p3_ * k3_ / (p1_ - p3_));
+}
+
 std::pair<double, double>
 DmpZeroC2::Vl0(double t)
 {
-  double D1 = k0_ * (k1_ - k2_ / p3_);
-  double D3 = -p3_ * k0_ * k3_ / (p1_ - p3_);
-  double D5 = k0_ * (k2_ / p3_ - k1_ + p3_ * k3_ / (p1_ - p3_));
   double exp_p1 = expApprox(-p1_ * t);
   double exp_p3 = expApprox(-p3_ * t);
-  double vl = D1 + t + D3 * exp_p1 + D5 * exp_p3;
-  double dvl_dt = 1.0 - D3 * p1_ * exp_p1 - D5 * p3_ * exp_p3;
+  double vl = d1_ + t + d3_ * exp_p1 + d5_ * exp_p3;
+  double dvl_dt = 1.0 - d3_ * p1_ * exp_p1 - d5_ * p3_ * exp_p3;
   return {vl, dvl_dt};
 }
 

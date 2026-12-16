@@ -45,17 +45,29 @@ using ParasiticNodeValueMap = std::map<ParasiticNode *, double>;
 using ResistorCurrentMap = std::map<ParasiticResistor *, double>;
 using ParasiticResistorSet = std::set<ParasiticResistor *>;
 // OpenROAD fork: the reduction owns its scratch space for one driver.
+struct ReduceNode;
+
+struct ReduceBranch
+{
+  ParasiticResistor *resistor;
+  ReduceNode *other;
+};
+
 struct ReduceNode
 {
-  explicit ReduceNode(std::pmr::memory_resource *storage);
-  std::pmr::vector<ParasiticResistor *> resistors;
+  ReduceNode(ParasiticNode *node,
+             std::pmr::memory_resource *storage);
+  ParasiticNode *node;
+  std::pmr::vector<ReduceBranch> branches;
   double coupling_cap{0.0};
   float downstream_cap{0.0F};
   bool visited{false};
 };
 
-ReduceNode::ReduceNode(std::pmr::memory_resource *storage) :
-  resistors(storage)
+ReduceNode::ReduceNode(ParasiticNode *node,
+                       std::pmr::memory_resource *storage) :
+  node(node),
+  branches(storage)
 {
 }
 
@@ -77,7 +89,7 @@ public:
 
 protected:
   void reducePiDfs(const Pin *drvr_pin,
-                   ParasiticNode *node,
+                   ReduceNode *state,
                    ParasiticResistor *from_res,
                    double src_resistance,
                    double &y1,
@@ -87,12 +99,6 @@ protected:
                    double &max_resistance);
   void indexDevices(const Parasitic *parasitic_network,
                     ParasiticNode *drvr_node);
-  void visit(ParasiticNode *node);
-  bool isVisited(ParasiticNode *node);
-  void leave(ParasiticNode *node);
-  void setDownstreamCap(ParasiticNode *node,
-                        float cap);
-  float downstreamCap(ParasiticNode *node);
   float pinCapacitance(ParasiticNode *node);
   bool isLoopResistor(ParasiticResistor *resistor);
   void markLoopResistor(ParasiticResistor *resistor);
@@ -121,19 +127,22 @@ ReduceToPi::indexDevices(const Parasitic *parasitic_network,
 {
   auto resistors = parasitics_->resistors(parasitic_network);
   nodes_.reserve(resistors.size() + 1);
-  nodes_.try_emplace(drvr_node, &storage_);
+  // Map elements stay at stable addresses across rehashes. Link the two
+  // endpoints once, in resistor order, for all subsequent DFS passes.
+  auto lookup = [this](ParasiticNode *node) {
+    return &nodes_.try_emplace(node, node, &storage_).first->second;
+  };
+  lookup(drvr_node);
   for (ParasiticResistor *resistor : resistors) {
-    for (ParasiticNode *node : {parasitics_->node1(resistor),
-                                parasitics_->node2(resistor)}) {
-      auto iter = nodes_.try_emplace(node, &storage_).first;
-      iter->second.resistors.push_back(resistor);
-    }
+    ReduceNode *first = lookup(parasitics_->node1(resistor));
+    ReduceNode *second = lookup(parasitics_->node2(resistor));
+    first->branches.push_back({resistor, second});
+    second->branches.push_back({resistor, first});
   }
   for (ParasiticCapacitor *capacitor : parasitics_->capacitors(parasitic_network)) {
     for (ParasiticNode *node : {parasitics_->node1(capacitor),
                                 parasitics_->node2(capacitor)}) {
-      auto iter = nodes_.try_emplace(node, &storage_).first;
-      iter->second.coupling_cap += parasitics_->value(capacitor);
+      lookup(node)->coupling_cap += parasitics_->value(capacitor);
     }
   }
 }
@@ -164,7 +173,7 @@ ReduceToPi::reduceToPi(const Parasitic *parasitic_network,
 
   double y1, y2, y3, dcap;
   double max_resistance = 0.0;
-  reducePiDfs(drvr_pin, drvr_node, nullptr, 0.0,
+  reducePiDfs(drvr_pin, &nodes_.at(drvr_node), nullptr, 0.0,
               y1, y2, y3, dcap, max_resistance);
 
   if (y2 == 0.0 || y3 == 0.0) {
@@ -186,7 +195,7 @@ ReduceToPi::reduceToPi(const Parasitic *parasitic_network,
 // Find admittance moments.
 void
 ReduceToPi::reducePiDfs(const Pin *drvr_pin,
-                        ParasiticNode *node,
+                        ReduceNode *state,
                         ParasiticResistor *from_res,
                         double src_resistance,
                         double &y1,
@@ -195,7 +204,8 @@ ReduceToPi::reducePiDfs(const Pin *drvr_pin,
                         double &dwn_cap,
                         double &max_resistance)
 {
-  double coupling_cap = nodes_.at(node).coupling_cap;
+  ParasiticNode *node = state->node;
+  double coupling_cap = state->coupling_cap;
 
   dwn_cap = parasitics_->nodeGndCap(node)
     + coupling_cap * coupling_cap_multiplier_
@@ -204,14 +214,13 @@ ReduceToPi::reducePiDfs(const Pin *drvr_pin,
   y2 = y3 = 0.0;
   max_resistance = std::max(max_resistance, src_resistance);
 
-  visit(node);
-  for (ParasiticResistor *resistor : nodes_.at(node).resistors) {
+  state->visited = true;
+  for (const auto &[resistor, other] : state->branches) {
     if (!isLoopResistor(resistor)) {
-      ParasiticNode *onode = parasitics_->otherNode(resistor, node);
       // One commercial extractor creates resistors with identical from/to nodes.
-      if (onode != node
+      if (other != state
           && resistor != from_res) {
-        if (isVisited(onode)) {
+        if (other->visited) {
           // Resistor loop.
           debugPrint(debug_, "parasitic_reduce", 2, " loop detected thru resistor {}",
                      parasitics_->id(resistor));
@@ -220,7 +229,7 @@ ReduceToPi::reducePiDfs(const Pin *drvr_pin,
         else {
           double r = parasitics_->value(resistor);
           double yd1, yd2, yd3, dcap;
-          reducePiDfs(drvr_pin, onode, resistor, src_resistance + r,
+          reducePiDfs(drvr_pin, other, resistor, src_resistance + r,
                       yd1, yd2, yd3, dcap, max_resistance);
           // Rule 3.  Upstream traversal of a series resistor.
           // Rule 4.  Parallel admittances add.
@@ -233,8 +242,8 @@ ReduceToPi::reducePiDfs(const Pin *drvr_pin,
     }
   }
 
-  setDownstreamCap(node, dwn_cap);
-  leave(node);
+  state->downstream_cap = dwn_cap;
+  state->visited = false;
   debugPrint(debug_, "parasitic_reduce", 3,
              " node {} y1={:.3g} y2={:.3g} y3={:.3g} cap={:.3g}",
              parasitics_->name(node), y1, y2, y3, dwn_cap);
@@ -261,24 +270,6 @@ ReduceToPi::pinCapacitance(ParasiticNode *node)
   return pin_cap;
 }
 
-void
-ReduceToPi::visit(ParasiticNode *node)
-{
-  nodes_.at(node).visited = true;
-}
-
-bool
-ReduceToPi::isVisited(ParasiticNode *node)
-{
-  return nodes_.at(node).visited;
-}
-
-void
-ReduceToPi::leave(ParasiticNode *node)
-{
-  nodes_.at(node).visited = false;
-}
-
 bool
 ReduceToPi::isLoopResistor(ParasiticResistor *resistor)
 {
@@ -289,19 +280,6 @@ void
 ReduceToPi::markLoopResistor(ParasiticResistor *resistor)
 {
   loop_resistors_.insert(resistor);
-}
-
-void
-ReduceToPi::setDownstreamCap(ParasiticNode *node,
-                             float cap)
-{
-  nodes_.at(node).downstream_cap = cap;
-}
-
-float
-ReduceToPi::downstreamCap(ParasiticNode *node)
-{
-  return nodes_.at(node).downstream_cap;
 }
 
 ////////////////////////////////////////////////////////////////
@@ -318,7 +296,7 @@ public:
                           const Scene *scene,
                           const MinMax *min_max);
   void reduceElmoreDfs(const Pin *drvr_pin,
-                       ParasiticNode *node,
+                       ReduceNode *state,
                        ParasiticResistor *from_res,
                        double elmore,
                        Parasitic *pi_elmore);
@@ -368,7 +346,7 @@ ReduceToPiElmore::makePiElmore(const Parasitic *parasitic_network,
   Parasitic *pi_elmore = parasitics_->makePiElmore(drvr_pin, rf, min_max,
                                                    c2, rpi, c1);
   parasitics_->setIsReducedParasiticNetwork(pi_elmore, true);
-  reduceElmoreDfs(drvr_pin, drvr_node, nullptr, 0.0, pi_elmore);
+  reduceElmoreDfs(drvr_pin, &nodes_.at(drvr_node), nullptr, 0.0, pi_elmore);
   return pi_elmore;
 }
 
@@ -376,30 +354,29 @@ ReduceToPiElmore::makePiElmore(const Parasitic *parasitic_network,
 // set by reducePiDfs.
 void
 ReduceToPiElmore::reduceElmoreDfs(const Pin *drvr_pin,
-                                  ParasiticNode *node,
+                                  ReduceNode *state,
                                   ParasiticResistor *from_res,
                                   double elmore,
                                   Parasitic *pi_elmore)
 {
-  const Pin *pin = parasitics_->pin(node);
+  const Pin *pin = parasitics_->pin(state->node);
   if (from_res && pin && network_->isLoad(pin)) {
     debugPrint(debug_, "parasitic_reduce", 2, " Load {} elmore={:.3g}",
                network_->pathName(pin),
                elmore);
     parasitics_->setElmore(pi_elmore, pin, elmore);
   }
-  visit(node);
-  for (ParasiticResistor *resistor : nodes_.at(node).resistors) {
-    ParasiticNode *onode = parasitics_->otherNode(resistor, node);
+  state->visited = true;
+  for (const auto &[resistor, other] : state->branches) {
     if (resistor != from_res
-        && !isVisited(onode)
+        && !other->visited
         && !isLoopResistor(resistor)) {
       float r = parasitics_->value(resistor);
-      double onode_elmore = elmore + r * downstreamCap(onode);
-      reduceElmoreDfs(drvr_pin, onode, resistor, onode_elmore, pi_elmore);
+      double onode_elmore = elmore + r * other->downstream_cap;
+      reduceElmoreDfs(drvr_pin, other, resistor, onode_elmore, pi_elmore);
     }
   }
-  leave(node);
+  state->visited = false;
 }
 
 ////////////////////////////////////////////////////////////////
@@ -426,12 +403,12 @@ private:
                    ParasiticNode *drvr_node,
                    int moment_count);
   void findMoments(const Pin *drvr_pin,
-                   ParasiticNode *node,
+                   ReduceNode *state,
                    double from_volt,
                    ParasiticResistor *from_res,
                    int moment_index);
   double findBranchCurrents(const Pin *drvr_pin,
-                            ParasiticNode *node,
+                            ReduceNode *state,
                             ParasiticResistor *from_res,
                             int moment_index);
   double moment(ParasiticNode *node,
@@ -546,42 +523,43 @@ ReduceToPiPoleResidue2::findMoments(const Pin *drvr_pin,
 {
   // Driver model thevenin resistance.
   double rd = 0.0;
+  ReduceNode *root = &nodes_.at(drvr_node);
   // Zero'th moments are all 1 because Vin(0)=1 and there is no
   // current thru the resistors.  Thus, there is no point in doing a
   // pass to find the zero'th moments.
   for (int moment_index = 1; moment_index < moment_count; moment_index++) {
-    double rd_i = findBranchCurrents(drvr_pin, drvr_node, nullptr, moment_index);
+    double rd_i = findBranchCurrents(drvr_pin, root, nullptr, moment_index);
     double rd_volt = rd_i * rd;
     setMoment(drvr_node, 0.0, moment_index);
-    findMoments(drvr_pin, drvr_node, -rd_volt, nullptr, moment_index);
+    findMoments(drvr_pin, root, -rd_volt, nullptr, moment_index);
   }
 }
 
 double
 ReduceToPiPoleResidue2::findBranchCurrents(const Pin *drvr_pin,
-                                           ParasiticNode *node,
+                                           ReduceNode *state,
                                            ParasiticResistor *from_res,
                                            int moment_index)
 {
-  visit(node);
+  state->visited = true;
   double branch_i = 0.0;
-  for (ParasiticResistor *resistor : nodes_.at(node).resistors) {
-    ParasiticNode *onode = parasitics_->otherNode(resistor, node);
+  for (const auto &[resistor, other] : state->branches) {
     // One commercial extractor creates resistors with identical from/to nodes.
-    if (onode != node
+    if (other != state
         && resistor != from_res
-        && !isVisited(onode)
+        && !other->visited
         && !isLoopResistor(resistor)) {
-      branch_i += findBranchCurrents(drvr_pin, onode, resistor, moment_index);
+      branch_i += findBranchCurrents(drvr_pin, other, resistor, moment_index);
     }
   }
-  double coupling_cap = nodes_.at(node).coupling_cap;
+  double coupling_cap = state->coupling_cap;
 
+  ParasiticNode *node = state->node;
   double cap = parasitics_->nodeGndCap(node)
     + coupling_cap * coupling_cap_multiplier_
     + pinCapacitance(node);
   branch_i += cap * moment(node, moment_index - 1);
-  leave(node);
+  state->visited = false;
   if (from_res) {
     setCurrent(from_res, branch_i);
     debugPrint(debug_, "parasitic_reduce", 3, " res i={:.3g}", branch_i);
@@ -591,31 +569,30 @@ ReduceToPiPoleResidue2::findBranchCurrents(const Pin *drvr_pin,
 
 void
 ReduceToPiPoleResidue2::findMoments(const Pin *drvr_pin,
-                                    ParasiticNode *node,
+                                    ReduceNode *state,
                                     double from_volt,
                                     ParasiticResistor *from_res,
                                     int moment_index)
 {
-  visit(node);
-  for (ParasiticResistor *resistor : nodes_.at(node).resistors) {
-    ParasiticNode *onode = parasitics_->otherNode(resistor, node);
+  state->visited = true;
+  for (const auto &[resistor, other] : state->branches) {
     // One commercial extractor creates resistors with identical from/to nodes.
-    if (onode != node
+    if (other != state
         && resistor != from_res
-        && !isVisited(onode)
+        && !other->visited
         && !isLoopResistor(resistor)) {
       double r = parasitics_->value(resistor);
       double r_volt = r * current(resistor);
       double onode_volt = from_volt - r_volt;
-      setMoment(onode, onode_volt, moment_index);
+      setMoment(other->node, onode_volt, moment_index);
       debugPrint(debug_, "parasitic_reduce", 3, " moment {} {} {:.3g}",
-                 parasitics_->name(onode),
+                 parasitics_->name(other->node),
                  moment_index,
                  onode_volt);
-      findMoments(drvr_pin, onode, onode_volt, resistor, moment_index);
+      findMoments(drvr_pin, other, onode_volt, resistor, moment_index);
     }
   }
-  leave(node);
+  state->visited = false;
 }
 
 double
