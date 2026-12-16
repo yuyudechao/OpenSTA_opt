@@ -129,7 +129,11 @@ EOL \r?\n
 <comment>"*"+"/" BEGIN(INITIAL);
 
 \"	{
-        // OpenROAD fork: scan ordinary quoted table rows in one pass.
+        // OpenROAD fork: only the Flex 2.6.4 skeleton has been verified
+        // to resume at yy_c_buf_p after a token. Use the qstring rules
+        // with other skeletons, including Flex 2.7.
+#if YY_FLEX_MAJOR_VERSION == 2 && YY_FLEX_MINOR_VERSION == 6 \
+    && YY_FLEX_SUBMINOR_VERSION == 4
         // Flex saves the byte after yytext and terminates its buffer with
         // NUL. Leave escapes, line breaks and refills to the qstring rules.
         char *start = yy_c_buf_p;
@@ -150,6 +154,10 @@ EOL \r?\n
           token_.clear();
           BEGIN(qstring);
         }
+#else
+        token_.clear();
+        BEGIN(qstring);
+#endif
 	}
 
 <qstring>\" {
