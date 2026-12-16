@@ -24,6 +24,7 @@
 
 #include "SpefReader.hh"
 
+#include <charconv>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -92,6 +93,7 @@ SpefReader::SpefReader(std::string_view filename,
   min_max_(min_max),
   parasitics_(parasitics)
 {
+  trace_lookups_ = debug_->check("spef_lookup", 1);
   parasitics->setCouplingCapFactor(coupling_cap_factor);
 }
 
@@ -441,15 +443,18 @@ void
 SpefReader::dspfBegin(Net *net)
 {
   if (net) {
-    const Net *dspef_net = network_->isTopInstance(instance_) ? net : dspefNet(net);
+    // Even at the top scope a *D_NET name can refer to a child net.
+    const Net *dspef_net = network_->highestConnectedNet(net);
     // Reduced models made from the network before this read are stale.
     parasitics_->deleteReducedParasitics(dspef_net);
     parasitic_ = parasitics_->findParasiticNetwork(dspef_net);
-    if (parasitic_ == nullptr)
+    if (parasitic_ == nullptr || parasitics_->net(parasitic_) == nullptr)
       parasitic_ = parasitics_->makeParasiticNetwork(dspef_net, pin_cap_included_);
     else if (replace_)
       parasitics_->clearParasiticNetwork(parasitic_, pin_cap_included_);
     net_ = net;
+    for (auto &entry : nodes_)
+      entry.object = nullptr;
   }
   else {
     parasitic_ = nullptr;
@@ -457,28 +462,11 @@ SpefReader::dspfBegin(Net *net)
   }
 }
 
-const Net *
-SpefReader::dspefNet(const Net *net)
-{
-  const Net *dspef_net = net;
-  NetTermIterator *term_iter = network_->termIterator(net);
-  if (term_iter->hasNext()) {
-    Term *term = term_iter->next();
-    Pin *hpin = network_->pin(term);
-    const Net *term_net = network_->net(hpin);
-    if (term_net)
-      dspef_net = term_net;
-  }
-  delete term_iter;
-  // The highest connected net owns the parasitic network.
-  return network_->highestConnectedNet(dspef_net);
-}
-
 void
 SpefReader::dspfFinish()
 {
   if (parasitic_ && reduce_) {
-    const Net *dspef_net = dspefNet(net_);
+    const Net *dspef_net = parasitics_->net(parasitic_);
     arc_delay_calc_->reduceParasitic(parasitic_, dspef_net, scene_, min_max_);
     parasitics_->deleteParasiticNetwork(dspef_net);
   }
@@ -490,65 +478,88 @@ ParasiticNode *
 SpefReader::findParasiticNode(std::string_view name,
                               bool local_only)
 {
+  ParasiticNode *node = nullptr;
   if (!name.empty() && parasitic_) {
-    size_t delim = name.rfind(delimiter_);
-    if (delim != std::string::npos) {
-      std::string_view name1_mapped = name.substr(0, delim);
-      std::string_view name2 = name.substr(delim + 1);
-      std::string_view name1 = nameMapLookup(name1_mapped);
-      if (!name1.empty()) {
-        Instance *inst = findInstanceRelative(name1);
-        if (inst) {
-          // <instance>:<port>
-          Pin *pin = network_->findPin(inst, name2);
-          if (pin) {
-            if (local_only && !network_->isConnected(net_, pin))
-              warn(1651, "{} not connected to net {}.",
-                   sdc_network_->pathName(pin),
-                   sdc_network_->pathName(net_));
-            return parasitics_->ensureParasiticNode(parasitic_, pin, network_);
-          }
-          else
-            warn(1652, "pin {}{}{} not found.",
-                 name1, delimiter_, name2);
-        }
-        else {
-          Net *net = findNet(name1);
-          if (net) {
-            // <net>:<subnode_id>
-            if (isDigits(name2)) {
-              uint32_t id = std::stoi(std::string(name2));
-              if (local_only && !network_->isConnected(net, net_))
-                warn(1653, "{}{}{} not connected to net {}.",
-                     name1, delimiter_, name2, network_->pathName(net_));
-              return parasitics_->ensureParasiticNode(parasitic_, net, id, network_);
-            }
-            else
-              warn(1654, "node {}{}{} not a pin or net:number",
-                   name1, delimiter_, name2);
-          }
-        }
-      }
-    }
+    auto &entry = nodes_[std::hash<std::string_view>{}(name) % nodes_.size()];
+    if (entry.object && entry.name == name)
+      node = entry.object;
     else {
-      // <top_level_port>
-      std::string_view name1 = nameMapLookup(name);
-      if (!name1.empty()) {
-        Pin *pin = findPortPinRelative(name1);
-        if (pin) {
-          if (local_only && !network_->isConnected(net_, pin))
-            warn(1655, "{} not connected to net {}.", name1,
-                 network_->pathName(net_));
-          return parasitics_->ensureParasiticNode(parasitic_, pin, network_);
-        }
-        else
-          warn(1656, "pin {} not found.", name1);
+      bool connected = false;
+      node = resolveParasiticNode(name, local_only, connected);
+      if (connected && !trace_lookups_) {
+        entry.name = name;
+        entry.object = node;
       }
-      else
-        warn(1657, "pin {} not found.", name);
     }
   }
-  return nullptr;
+  return node;
+}
+
+ParasiticNode *
+SpefReader::resolveParasiticNode(std::string_view name,
+                                 bool local_only,
+                                 bool &connected)
+{
+  ParasiticNode *node = nullptr;
+  size_t delim = name.rfind(delimiter_);
+  if (delim != std::string_view::npos) {
+    std::string_view name1 = nameMapLookup(name.substr(0, delim));
+    std::string_view name2 = name.substr(delim + 1);
+    if (!name1.empty()) {
+      Instance *inst = findInstanceRelative(name1);
+      if (inst) {
+        Pin *pin = network_->findPin(inst, name2);
+        if (pin) {
+          connected = local_only && network_->isConnected(net_, pin);
+          if (local_only && !connected)
+            warn(1651, "{} not connected to net {}.",
+                 sdc_network_->pathName(pin),
+                 sdc_network_->pathName(net_));
+          node = parasitics_->ensureParasiticNode(parasitic_, pin, network_);
+        }
+        else
+          warn(1652, "pin {}{}{} not found.", name1, delimiter_, name2);
+      }
+      else {
+        Net *net = findNet(name1);
+        if (net) {
+          if (isDigits(name2)) {
+            int id;
+            const char *end = name2.data() + name2.size();
+            auto result = std::from_chars(name2.data(), end, id);
+            if (result.ec != std::errc())
+              id = std::stoi(std::string(name2));
+            connected = local_only && network_->isConnected(net, net_);
+            if (local_only && !connected)
+              warn(1653, "{}{}{} not connected to net {}.",
+                   name1, delimiter_, name2, network_->pathName(net_));
+            node = parasitics_->ensureParasiticNode(parasitic_, net, id, network_);
+          }
+          else
+            warn(1654, "node {}{}{} not a pin or net:number",
+                 name1, delimiter_, name2);
+        }
+      }
+    }
+  }
+  else {
+    std::string_view name1 = nameMapLookup(name);
+    if (!name1.empty()) {
+      Pin *pin = findPortPinRelative(name1);
+      if (pin) {
+        connected = local_only && network_->isConnected(net_, pin);
+        if (local_only && !connected)
+          warn(1655, "{} not connected to net {}.", name1,
+               network_->pathName(net_));
+        node = parasitics_->ensureParasiticNode(parasitic_, pin, network_);
+      }
+      else
+        warn(1656, "pin {} not found.", name1);
+    }
+    else
+      warn(1657, "pin {} not found.", name);
+  }
+  return node;
 }
 
 void

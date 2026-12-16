@@ -156,6 +156,8 @@ public:
                             const PatternMatch *pattern,
                             NetSeq &matches) const override;
   Instance *instance(const Net *net) const override;
+  const Net *highestNetAbove(const Net *net) const override;
+  const Net *highestConnectedNet(const Net *net) const override;
   bool isPower(const Net *net) const override;
   bool isGround(const Net *net) const override;
   NetPinIterator *pinIterator(const Net *net) const override;

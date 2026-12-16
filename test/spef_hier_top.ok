@@ -1,0 +1,19 @@
+Net n1
+ Pin capacitance: 0.39-0.53
+ Wire capacitance: 4.00
+ Total capacitance: 4.39-4.53
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ sub1/u1/Y output (BUFx2_ASAP7_75t_R)
+
+Load pins
+ u2/A input (BUFx2_ASAP7_75t_R) 0.39-0.53
+
+Hierarchical pins
+ sub1/out output
+
+Found 2 unannotated drivers.
+Found 0 partially unannotated drivers.

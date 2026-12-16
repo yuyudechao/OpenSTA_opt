@@ -158,7 +158,9 @@ private:
   std::string stripped(std::string_view spef_name) const;
   ParasiticNode *findParasiticNode(std::string_view name,
                                    bool local_only);
-  const Net *dspefNet(const Net *net);
+  ParasiticNode *resolveParasiticNode(std::string_view name,
+                                      bool local_only,
+                                      bool &connected);
 
   std::string_view filename_;
   SpefScanner *scanner_{nullptr};
@@ -185,6 +187,9 @@ private:
   // Prefixes recur across the connection, capacitance and resistance sections.
   std::array<SpefLookup<Instance>, 256> instances_;
   std::array<SpefLookup<Net>, 256> nets_;
+  // Only connected nodes are reusable. A new *D_NET can clear the same network.
+  std::array<SpefLookup<ParasiticNode>, 32> nodes_;
+  bool trace_lookups_{false};
   SpefNameMap name_map_;
   StringSeq design_flow_;
   Parasitics *parasitics_{nullptr};

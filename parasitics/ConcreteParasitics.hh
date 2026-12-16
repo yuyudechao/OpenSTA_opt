@@ -25,9 +25,9 @@
 #pragma once
 
 #include <array>
-#include <map>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include "MinMax.hh"
 #include "Parasitics.hh"
@@ -43,8 +43,11 @@ constexpr size_t min_max_rise_fall_count = MinMax::index_count * RiseFall::index
 // the min values are populated for the min parasitics and
 // max values for max parasitics.
 using MinMaxRiseFallParasitics = std::array<ConcreteParasitic*, min_max_rise_fall_count>;
-using ConcreteParasiticMap = std::map<const Pin*, MinMaxRiseFallParasitics>;
-using ConcreteParasiticNetworkMap = std::map<const Net*, ConcreteParasiticNetwork>;
+// OpenROAD fork: these indexes are used for lookup only. The node and
+// device containers within each network retain their traversal order.
+using ConcreteParasiticMap = std::unordered_map<const Pin*, MinMaxRiseFallParasitics>;
+using ConcreteParasiticNetworkMap =
+    std::unordered_map<const Net*, ConcreteParasiticNetwork>;
 
 // This class acts as a BUILDER for parasitics.
 class ConcreteParasitics : public Parasitics

@@ -3,6 +3,13 @@
 This file summarizes user visible changes for each release.
 See [API changes](ApiChanges.md) for changes to the STA API.
 
+## 2026/12/16
+
+A top-level SPEF can name a net inside a child instance. OpenSTA now stores
+its detailed parasitics on the highest connected net, the same net used
+during delay calculation. Previously, timing could omit the wire capacitance
+and delay of such nets until the SPEF was read with `-reduce`.
+
 ## 2026/12/10
 
 Incremental propagation now carries small changes in load slew, arrival time

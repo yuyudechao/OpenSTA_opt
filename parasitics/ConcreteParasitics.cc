@@ -1223,15 +1223,10 @@ Parasitic *
 ConcreteParasitics::makeParasiticNetwork(const Net *net,
                                          bool includes_pin_caps)
 {
-  ConcreteParasiticNetwork *parasitic = nullptr;
-  auto itr = parasitic_network_map_.find(net);
-  if (itr == parasitic_network_map_.end())
-    parasitic = &parasitic_network_map_.try_emplace(net, network_).first->second;
-  else
-    parasitic = &itr->second;
-  parasitic->clear(net, includes_pin_caps);
+  auto iter = parasitic_network_map_.try_emplace(net, network_).first;
+  iter->second.clear(net, includes_pin_caps);
   ensureReducedParasitics(net);
-  return parasitic;
+  return &iter->second;
 }
 
 void

@@ -1153,6 +1153,24 @@ ConcreteNetwork::instance(const Net *net) const
   return reinterpret_cast<Instance*>(cnet->instance());
 }
 
+// OpenROAD fork: avoid allocating iterators and a visited set on flat nets.
+const Net *
+ConcreteNetwork::highestNetAbove(const Net *net) const
+{
+  const ConcreteNet *cnet = reinterpret_cast<const ConcreteNet*>(net);
+  return cnet->terms_ ? Network::highestNetAbove(net) : net;
+}
+
+const Net *
+ConcreteNetwork::highestConnectedNet(const Net *net) const
+{
+  const ConcreteNet *cnet = reinterpret_cast<const ConcreteNet*>(net);
+  bool hierarchical = cnet->terms_ != nullptr;
+  for (ConcretePin *pin = cnet->pins_; pin && !hierarchical; pin = pin->net_next_)
+    hierarchical = pin->term_ != nullptr;
+  return hierarchical ? Network::highestConnectedNet(net) : net;
+}
+
 bool
 ConcreteNetwork::isPower(const Net *net) const
 {
